@@ -1,0 +1,34 @@
+pkgname=galaxybook6-fnkeys
+pkgver=1.5
+pkgrel=1
+pkgdesc='Galaxy Book6: Fn+F5 touchpad, Fn+F10 microphone mute and Fn+F11 camera block (ACPI netlink, user service)'
+arch=('x86_64')
+license=('GPL-2.0-or-later')
+depends=('glibc' 'pipewire' 'wireplumber' 'jq' 'libnotify' 'polkit' 'acl' 'systemd' 'libpulse')
+source=(acpi-keyd.c galaxybook6-fnkey camera-block touchpad-switch system-sleep-touchpad 72-galaxybook6-touchpad.rules 71-galaxybook6-camera-block.rules org.galaxybook6.fnkeys.policy galaxybook6-fnkeys.service galaxybook6-micled galaxybook6-micled.service 60-galaxybook6-split-video.conf wireplumber-video-capture.conf)
+sha256sums=(SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP)
+
+build() {
+    ${CC:-cc} $CFLAGS $LDFLAGS -Wall -Wextra -o acpi-keyd acpi-keyd.c
+}
+
+package() {
+    install -Dm755 acpi-keyd "$pkgdir/usr/lib/galaxybook6-fnkeys/acpi-keyd"
+    install -Dm755 camera-block "$pkgdir/usr/lib/galaxybook6-fnkeys/camera-block"
+    install -Dm755 touchpad-switch "$pkgdir/usr/lib/galaxybook6-fnkeys/touchpad-switch"
+    install -Dm755 system-sleep-touchpad "$pkgdir/usr/lib/systemd/system-sleep/galaxybook6-touchpad"
+    install -Dm644 72-galaxybook6-touchpad.rules "$pkgdir/usr/lib/udev/rules.d/72-galaxybook6-touchpad.rules"
+    install -Dm755 galaxybook6-fnkey "$pkgdir/usr/bin/galaxybook6-fnkey"
+    install -Dm644 71-galaxybook6-camera-block.rules "$pkgdir/usr/lib/udev/rules.d/71-galaxybook6-camera-block.rules"
+    install -Dm644 org.galaxybook6.fnkeys.policy "$pkgdir/usr/share/polkit-1/actions/org.galaxybook6.fnkeys.policy"
+    install -Dm644 galaxybook6-fnkeys.service "$pkgdir/usr/lib/systemd/user/galaxybook6-fnkeys.service"
+    install -Dm755 galaxybook6-micled "$pkgdir/usr/bin/galaxybook6-micled"
+    install -Dm644 galaxybook6-micled.service "$pkgdir/usr/lib/systemd/user/galaxybook6-micled.service"
+    install -d "$pkgdir/usr/lib/systemd/user/default.target.wants"
+    ln -s ../galaxybook6-micled.service "$pkgdir/usr/lib/systemd/user/default.target.wants/galaxybook6-micled.service"
+    ln -s ../galaxybook6-fnkeys.service "$pkgdir/usr/lib/systemd/user/default.target.wants/galaxybook6-fnkeys.service"
+    install -Dm644 60-galaxybook6-split-video.conf "$pkgdir/usr/share/wireplumber/wireplumber.conf.d/60-galaxybook6-split-video.conf"
+    install -Dm644 wireplumber-video-capture.conf "$pkgdir/usr/lib/systemd/user/wireplumber@video-capture.service.d/50-galaxybook6.conf"
+    install -d "$pkgdir/usr/lib/systemd/user/pipewire.service.wants"
+    ln -s ../wireplumber@.service "$pkgdir/usr/lib/systemd/user/pipewire.service.wants/wireplumber@video-capture.service"
+}

@@ -1,0 +1,22 @@
+[Unit]
+Description=Galaxy Book: Wayland-Wheeltani (wheel autoscroll engine)
+Documentation=https://github.com/docloulou/Wayland-Wheeltani
+PartOf=galaxybook6-autoscroll.service
+
+[Service]
+Type=simple
+# gb6-overlay.patch: hold BTN_TASK while scrolling (the scroll stays in the window where the wheel was pressed,
+# the cursor is free) and report the distance to galaxybook6-autoscroll-overlay
+Environment=WHEELTANI_GB6_HOLD_BUTTON=1
+Environment=WHEELTANI_GB6_OVERLAY=%t/galaxybook6-autoscroll/overlay.sock
+# gb6-grab.patch: tell the manager about every click sent
+Environment=WHEELTANI_GB6_CLICKS=%t/galaxybook6-autoscroll/clicks.sock
+ExecStart=/usr/bin/wayland-wheeltani --no-interactive --config %t/galaxybook6-autoscroll/config.toml
+Restart=on-failure
+RestartSec=2
+RuntimeDirectory=wayland-wheeltani
+RuntimeDirectoryMode=0700
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+MemoryMax=64M

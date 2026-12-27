@@ -1,0 +1,57 @@
+pkgname=galaxybook6-autoscroll
+pkgver=1.8
+pkgrel=2
+_commit=d316b7d73460c186ca0455159a0141f17a64d71b   # Wayland-Wheeltani v1.4.0, reviewed 2026-12-22
+pkgdesc='Galaxy Book6: mouse wheel autoscroll for all apps (Wayland-Wheeltani) with game pause'
+arch=('x86_64')
+url='https://github.com/docloulou/Wayland-Wheeltani'
+license=('0BSD' 'MIT')   # Wheeltani: 0BSD, our files: MIT
+depends=('glibc' 'gcc-libs' 'python' 'python-gobject' 'libgudev' 'systemd' 'galaxybook6-ui' 'gtk4-layer-shell' 'python-cairo' 'polkit')
+optdepends=('python-evdev: number of pressed buttons in the reset log')
+makedepends=('cargo' 'git' 'hyprcursor')
+source=("wheeltani::git+https://github.com/docloulou/Wayland-Wheeltani#commit=$_commit"
+        settings.toml prepare manager galaxybook6-autoscroll.service galaxybook6-autoscroll-engine.service
+        70-galaxybook6-autoscroll.rules gb6-overlay.patch gb6-jitter.patch gb6-grab.patch overlay galaxybook6-autoscroll-overlay.service cursors)
+sha256sums=(SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP)
+
+prepare() {
+    cd wheeltani
+    patch -Np1 -i "$srcdir/gb6-overlay.patch"
+    patch -Np1 -i "$srcdir/gb6-jitter.patch"
+    patch -Np1 -i "$srcdir/gb6-grab.patch"
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd wheeltani
+    CARGO_TARGET_DIR=target cargo build --frozen --release -p wayland-wheeltani
+    # arrow cursor themes for Hyprland
+    cd "$srcdir"
+    rm -rf cursors-src && python3 -I "$srcdir/cursors" cursors-src
+    for d in cursors-src/gb6-autoscroll-*; do hyprcursor-util --create "$d" >/dev/null; done
+}
+
+package() {
+    install -Dm755 wheeltani/target/release/wayland-wheeltani "$pkgdir/usr/bin/wayland-wheeltani"
+    install -Dm755 wheeltani/target/release/wlw "$pkgdir/usr/bin/wlw"
+    install -Dm644 wheeltani/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 "$startdir/settings.toml" "$pkgdir/usr/share/galaxybook6-autoscroll/settings.toml"
+    install -Dm755 "$startdir/prepare" "$pkgdir/usr/lib/galaxybook6-autoscroll/prepare"
+    install -Dm755 "$startdir/overlay" "$pkgdir/usr/lib/galaxybook6-autoscroll/overlay"
+    for d in "$srcdir"/cursors-src/theme_gb6-autoscroll-*; do
+        n=$(basename "$d"); n=${n#theme_}
+        install -Dm644 "$d/manifest.hl" "$pkgdir/usr/share/icons/$n/manifest.hl"
+        install -Dm644 "$d"/hyprcursors/*.hlc -t "$pkgdir/usr/share/icons/$n/hyprcursors/"
+    done
+    install -Dm644 "$startdir/galaxybook6-autoscroll-overlay.service" "$pkgdir/usr/lib/systemd/user/galaxybook6-autoscroll-overlay.service"
+    install -Dm644 "$startdir/gb6_games.py" "$pkgdir/usr/lib/galaxybook6-autoscroll/gb6_games.py"
+    install -Dm755 "$startdir/manager" "$pkgdir/usr/lib/galaxybook6-autoscroll/manager"
+    install -Dm755 -t "$pkgdir/usr/lib/galaxybook6-autoscroll" "$startdir/input-reset" "$startdir/mouse-replug"
+    install -Dm644 "$startdir/galaxybook6-input-reset@.service" "$pkgdir/usr/lib/systemd/user/galaxybook6-input-reset@.service"
+    install -Dm644 "$startdir/org.galaxybook6.autoscroll.policy" "$pkgdir/usr/share/polkit-1/actions/org.galaxybook6.autoscroll.policy"
+    install -Dm644 "$startdir/galaxybook6-autoscroll.service" "$pkgdir/usr/lib/systemd/user/galaxybook6-autoscroll.service"
+    install -Dm644 "$startdir/galaxybook6-autoscroll-engine.service" "$pkgdir/usr/lib/systemd/user/galaxybook6-autoscroll-engine.service"
+    install -Dm644 "$startdir/70-galaxybook6-autoscroll.rules" "$pkgdir/usr/lib/udev/rules.d/70-galaxybook6-autoscroll.rules"
+    install -Dm644 "$startdir/kwin/metadata.json" "$pkgdir/usr/share/kwin/scripts/galaxybook6-gamewatch/metadata.json"
+    install -Dm644 "$startdir/kwin/contents/code/main.js" "$pkgdir/usr/share/kwin/scripts/galaxybook6-gamewatch/contents/code/main.js"
+}

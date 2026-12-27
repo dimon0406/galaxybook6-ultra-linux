@@ -1,0 +1,2916 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 02:00:07 +0300
+Subject: [PATCH] Workspace overview: live previews that follow the fingers
+
+Windows of the current workspace as large live previews and a strip of the
+other workspaces. Nothing is kept while it is closed.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ meson.build                               |    8 +
+ src/app/application.h                     |    2 +
+ src/app/application_events.cpp            |    1 +
+ src/app/application_ipc.cpp               |    1 +
+ src/app/application_services.cpp          |    3 +
+ src/app/application_ui.cpp                |   10 +
+ src/capture/toplevel_live_capture.cpp     |  610 ++++++++
+ src/capture/toplevel_live_capture.h       |   70 +
+ src/cli/schema_msg.h                      |   13 +
+ src/compositors/compositor_platform.cpp   |    4 +
+ src/compositors/compositor_platform.h     |    3 +
+ src/shell/overview/workspace_overview.cpp | 1707 +++++++++++++++++++++
+ src/shell/overview/workspace_overview.h   |  178 +++
+ src/shell/wayland/capture_globals.cpp     |   12 +
+ src/shell/wayland/capture_globals.h       |    4 +
+ 15 files changed, 2626 insertions(+)
+ create mode 100644 src/capture/toplevel_live_capture.cpp
+ create mode 100644 src/capture/toplevel_live_capture.h
+ create mode 100644 src/shell/overview/workspace_overview.cpp
+ create mode 100644 src/shell/overview/workspace_overview.h
+
+diff --git a/meson.build b/meson.build
+index 16a7139..4140cfb 100644
+--- a/meson.build
++++ b/meson.build
+@@ -65,6 +65,8 @@ endif
+ # ── Dependencies ──────────────────────────────────────────────────────────────
+ sdbus_cpp_dep       = dependency('sdbus-c++')
+ wayland_client_dep  = dependency('wayland-client')
++gbm_dep             = dependency('gbm')
++libdrm_dep          = dependency('libdrm')
+ wayland_protos_dep  = dependency('wayland-protocols')
+ cairo_dep           = dependency('cairo')
+ pango_dep           = dependency('pango', version: '>=1.50')
+@@ -357,6 +359,8 @@ foreach _p : [
+     wayland_protos_dir / 'staging/ext-image-capture-source/ext-image-capture-source-v1.xml'],
+   ['ext-image-copy-capture-v1',
+     wayland_protos_dir / 'staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml'],
++  ['linux-dmabuf-v1',
++    wayland_protos_dir / 'stable/linux-dmabuf/linux-dmabuf-v1.xml'],
+   ['idle-inhibit-unstable-v1',
+     wayland_protos_dir / 'unstable/idle-inhibit/idle-inhibit-unstable-v1.xml'],
+ 
+@@ -761,6 +765,7 @@ _noctalia_sources = files(
+   'src/shell/backdrop/backdrop_surface.cpp',
+   'src/shell/backdrop/wallpaper_renderer.cpp',
+   'src/shell/overview/overview_launcher_capture.cpp',
++  'src/shell/overview/workspace_overview.cpp',
+   'src/system/app_identity.cpp',
+   'src/shell/wallpaper/wallpaper_paths.cpp',
+   'src/shell/wallpaper/wallpaper_geometry.cpp',
+@@ -887,6 +892,7 @@ _noctalia_sources = files(
+   'src/system/location_service.cpp',
+   'src/capture/screencopy_capture.cpp',
+   'src/capture/pointer_cursor_capture.cpp',
++  'src/capture/toplevel_live_capture.cpp',
+   'src/capture/toplevel_thumbnail_capture.cpp',
+   'src/capture/screencopy_util.cpp',
+   'src/capture/screenshot_capture.cpp',
+@@ -1042,6 +1048,8 @@ _noctalia_inc = [
+ _noctalia_system_dependencies = [
+   sdbus_cpp_dep,
+   wayland_client_dep,
++  gbm_dep,
++  libdrm_dep,
+   cairo_dep,
+   pango_dep,
+   pangocairo_dep,
+diff --git a/src/app/application.h b/src/app/application.h
+index afc69cf..99dd304 100644
+--- a/src/app/application.h
++++ b/src/app/application.h
+@@ -64,6 +64,7 @@
+ #include "shell/osd/osd_overlay.h"
+ #include "shell/osd/privacy_osd.h"
+ #include "shell/overview/overview_launcher_capture.h"
++#include "shell/overview/workspace_overview.h"
+ #include "shell/panel/panel_manager.h"
+ #include "shell/plugin_layer/plugin_layer_host.h"
+ #include "shell/screen_corners/screen_corners.h"
+@@ -394,6 +395,7 @@ private:
+       m_scriptApi, &m_fileWatcher, &m_httpClient, &m_clipboardService
+   };
+   WindowSwitcher m_windowSwitcher;
++  WorkspaceOverview m_workspaceOverview;
+   OverviewLauncherCapture m_overviewLauncherCapture;
+   NotificationToast m_notificationToast;
+   AudioOsd m_audioOsd;
+diff --git a/src/app/application_events.cpp b/src/app/application_events.cpp
+index 6950d13..4374cb0 100644
+--- a/src/app/application_events.cpp
++++ b/src/app/application_events.cpp
+@@ -73,6 +73,7 @@ void Application::recoverGraphicsAfterReset() {
+   try {
+     // A robust-context reset invalidates the whole share group. Tear down every
+     // child before replacing the root, and do it outside the render callback.
++    m_workspaceOverview.abort();
+     m_lockScreen.prepareForGraphicsReset();
+     m_backdrop.prepareForGraphicsReset();
+     m_thumbnailService.abandonGpuResources();
+diff --git a/src/app/application_ipc.cpp b/src/app/application_ipc.cpp
+index 6ebded7..8afa871 100644
+--- a/src/app/application_ipc.cpp
++++ b/src/app/application_ipc.cpp
+@@ -728,6 +728,7 @@ void Application::initIpc() {
+   }
+   m_screenshotService.registerIpc(m_ipcService, m_configService);
+   m_windowSwitcher.registerIpc(m_ipcService);
++  m_workspaceOverview.registerIpc(m_ipcService);
+   for (const noctalia::cli::Command& command : noctalia::cli::kMsgCmd.subcommands) {
+     if (!m_ipcService.hasHandler(command.name)) {
+       kLog.debug("IPC schema command '{}' has no registered handler", command.name);
+diff --git a/src/app/application_services.cpp b/src/app/application_services.cpp
+index 4fad163..e7b027e 100644
+--- a/src/app/application_services.cpp
++++ b/src/app/application_services.cpp
+@@ -948,6 +948,7 @@ void Application::reconcileOutputSurfaces() {
+   m_notificationToast.onOutputChange();
+   m_osdOverlay.onOutputChange();
+   m_windowSwitcher.onOutputChange();
++  m_workspaceOverview.onOutputChange();
+   m_pluginLayerHost.onOutputChange();
+ }
+ 
+@@ -990,6 +991,7 @@ void Application::initWaylandCallbacks() {
+     m_dock.onWorkspaceChanged();
+     m_bar.refresh();
+     m_windowSwitcher.onToplevelChange();
++    m_workspaceOverview.onWorkspaceChange();
+   });
+   m_compositorPlatform.setKeyboardLayoutChangeCallback([this] {
+     m_bar.refresh();
+@@ -1007,6 +1009,7 @@ void Application::initWaylandCallbacks() {
+     m_bar.refresh();
+     m_dock.refresh();
+     m_windowSwitcher.onToplevelChange();
++    m_workspaceOverview.onToplevelChange();
+   });
+   if constexpr (kLockKeysEnabled) {
+     if (lockKeysConsumersEnabled(m_configService.config())) {
+diff --git a/src/app/application_ui.cpp b/src/app/application_ui.cpp
+index d2475b8..ac51133 100644
+--- a/src/app/application_ui.cpp
++++ b/src/app/application_ui.cpp
+@@ -363,6 +363,7 @@ void Application::initLockScreenAndSession() {
+   });
+   m_lockScreen.setSessionHooks(
+       [this] {
++        m_workspaceOverview.abort();
+         m_idleGraceOverlay.hide();
+         m_lockscreenWidgetsController.onLockStateChanged();
+         syncLockScreenDoNotDisturb();
+@@ -441,6 +442,9 @@ void Application::initInputDispatch() {
+       m_lockScreen.onPointerEvent(event);
+       return;
+     }
++    if (m_workspaceOverview.isActive() && m_workspaceOverview.onPointerEvent(event)) {
++      return;
++    }
+     if (m_windowSwitcher.isActive()) {
+       if (m_windowSwitcher.onPointerEvent(event)) {
+         return;
+@@ -516,6 +520,9 @@ void Application::initInputDispatch() {
+       m_lockScreen.onKeyboardEvent(event);
+       return;
+     }
++    if (m_workspaceOverview.isActive() && m_workspaceOverview.onKeyboardEvent(event)) {
++      return;
++    }
+     // Grab popups are modal: while one is open it owns the keyboard and ESC
+     // dismisses it before anything behind can react.
+     if (ContextMenuPopup::dispatchKeyboardEvent(event)) {
+@@ -825,6 +832,9 @@ void Application::initNotificationAndOsd() {
+ 
+   TooltipManager::instance().initialize(m_wayland, &m_configService, &m_renderContext);
+   m_osdOverlay.initialize(m_wayland, m_compositorPlatform, &m_configService, &m_renderContext);
++  m_workspaceOverview.initialize(
++      m_wayland, &m_renderContext, m_compositorPlatform, &m_configService, &m_sharedTextureCache, &m_lockScreen
++  );
+   m_windowSwitcher.initialize(m_wayland, &m_renderContext, m_compositorPlatform, &m_configService);
+   m_configService.addReloadCallback([this] { m_windowSwitcher.onConfigReload(); });
+   m_configService.addReloadCallback([this] { m_osdOverlay.onConfigReload(); });
+diff --git a/src/capture/toplevel_live_capture.cpp b/src/capture/toplevel_live_capture.cpp
+new file mode 100644
+index 0000000..303e915
+--- /dev/null
++++ b/src/capture/toplevel_live_capture.cpp
+@@ -0,0 +1,610 @@
++#include "capture/toplevel_live_capture.h"
++
++#include "core/log.h"
++#include "ext-image-capture-source-v1-client-protocol.h"
++#include "ext-image-copy-capture-v1-client-protocol.h"
++#include "linux-dmabuf-v1-client-protocol.h"
++#include "shell/wayland/capture_globals.h"
++#include "wayland/wayland_connection.h"
++
++// clang-format off
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <GLES2/gl2.h>
++#include <GLES2/gl2ext.h>
++// clang-format on
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <cstring>
++#include <drm_fourcc.h>
++#include <fcntl.h>
++#include <gbm.h>
++#include <unistd.h>
++#include <xf86drm.h>
++
++namespace {
++
++  constexpr Logger kLog("live-capture");
++  constexpr int kMaxPlanes = 4;
++
++  double nowMs() {
++    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
++  }
++
++  constexpr char kVertex[] = R"(
++attribute vec2 a_position;
++varying vec2 v_uv;
++void main() {
++    v_uv = a_position;
++    gl_Position = vec4(a_position * 2.0 - 1.0, 0.0, 1.0);
++}
++)";
++  // Four bilinear taps cover a reduction of up to four times, so small text does not shimmer. The compositor hands out
++  // premultiplied pixels, the shell's image shader expects straight ones.
++  constexpr char kFragment[] = R"(
++precision highp float;
++uniform sampler2D u_texture;
++uniform vec2 u_step;
++varying vec2 v_uv;
++void main() {
++    vec4 c = 0.25 * (texture2D(u_texture, v_uv + u_step * vec2(-1.0, -1.0))
++        + texture2D(u_texture, v_uv + u_step * vec2(1.0, -1.0))
++        + texture2D(u_texture, v_uv + u_step * vec2(-1.0, 1.0))
++        + texture2D(u_texture, v_uv + u_step * vec2(1.0, 1.0)));
++    gl_FragColor = vec4(c.a > 0.0 ? c.rgb / c.a : vec3(0.0), c.a);
++}
++)";
++
++  GLuint compileShader(GLenum type, const char* source) {
++    const GLuint shader = glCreateShader(type);
++    glShaderSource(shader, 1, &source, nullptr);
++    glCompileShader(shader);
++    GLint ok = 0;
++    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
++    if (ok == 0) {
++      glDeleteShader(shader);
++      return 0;
++    }
++    return shader;
++  }
++
++  GLuint makeTexture() {
++    GLuint texture = 0;
++    glGenTextures(1, &texture);
++    glBindTexture(GL_TEXTURE_2D, texture);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    return texture;
++  }
++
++} // namespace
++
++struct ToplevelLiveStreamImpl {
++  ToplevelLiveCapture& owner;
++  std::function<void()> onReady;
++  ext_image_capture_source_v1* source = nullptr;
++  ext_image_copy_capture_session_v1* session = nullptr;
++  ext_image_copy_capture_frame_v1* frame = nullptr;
++
++  // Constraints of the session; a resized window sends a new set.
++  int width = 0;
++  int height = 0;
++  std::uint64_t deviceId = 0;
++  std::uint32_t format = 0;
++  std::vector<std::uint64_t> modifiers;
++  bool collecting = false;
++  bool constrained = false;
++
++  wl_buffer* buffer = nullptr;
++  gbm_bo* bo = nullptr;
++  int bufferWidth = 0;
++  int bufferHeight = 0;
++  GLuint bufferTexture = 0;
++  EGLImageKHR image = EGL_NO_IMAGE_KHR;
++
++  GLuint previewTexture = 0;
++  GLuint previewFramebuffer = 0;
++  int previewWidth = 0;
++  int previewHeight = 0;
++  int targetWidth = 1;
++  int targetHeight = 1;
++  std::uint64_t generation = 0;
++
++  bool wanted = false;
++  bool isDirty = false;
++  bool isFailed = false;
++  bool everReady = false;
++  int failures = 0;
++  double requestedMs = 0.0;
++
++  ToplevelLiveStreamImpl(ToplevelLiveCapture& capture, std::function<void()> ready)
++      : owner(capture), onReady(std::move(ready)) {}
++
++  ~ToplevelLiveStreamImpl() {
++    if (frame != nullptr) {
++      ext_image_copy_capture_frame_v1_destroy(frame);
++    }
++    if (session != nullptr) {
++      ext_image_copy_capture_session_v1_destroy(session);
++    }
++    if (source != nullptr) {
++      ext_image_capture_source_v1_destroy(source);
++    }
++    releaseBuffer();
++    if (previewFramebuffer != 0) {
++      glDeleteFramebuffers(1, &previewFramebuffer);
++    }
++    if (previewTexture != 0) {
++      glDeleteTextures(1, &previewTexture);
++    }
++  }
++
++  // The GL side of a buffer exists only after an upload(), so without one this needs no context.
++  void releaseBuffer() {
++    if (bufferTexture != 0) {
++      glDeleteTextures(1, &bufferTexture);
++      bufferTexture = 0;
++    }
++    if (image != EGL_NO_IMAGE_KHR) {
++      static const auto destroyImage =
++          reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(eglGetProcAddress("eglDestroyImageKHR"));
++      if (destroyImage != nullptr) {
++        destroyImage(eglGetCurrentDisplay(), image);
++      }
++      image = EGL_NO_IMAGE_KHR;
++    }
++    if (buffer != nullptr) {
++      wl_buffer_destroy(buffer);
++      buffer = nullptr;
++    }
++    if (bo != nullptr) {
++      gbm_bo_destroy(bo);
++      bo = nullptr;
++    }
++  }
++
++  void fail(const char* reason) {
++    if (!isFailed) {
++      kLog.info("window preview: {}", reason);
++    }
++    isFailed = true;
++    if (onReady) {
++      onReady();
++    }
++  }
++
++  void beginConstraints() {
++    if (!collecting) {
++      collecting = true;
++      format = 0;
++      modifiers.clear();
++    }
++  }
++
++  bool createBuffer() {
++    gbm_device* gbm = owner.device(deviceId);
++    if (gbm == nullptr || format == 0 || width <= 0 || height <= 0) {
++      return false;
++    }
++    if (!modifiers.empty()) {
++      bo = gbm_bo_create_with_modifiers2(
++          gbm, static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height), format, modifiers.data(),
++          static_cast<unsigned>(modifiers.size()), GBM_BO_USE_RENDERING
++      );
++    }
++    if (bo == nullptr) {
++      bo = gbm_bo_create(
++          gbm, static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height), format,
++          GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR
++      );
++    }
++    if (bo == nullptr || gbm_bo_get_plane_count(bo) > kMaxPlanes) {
++      return false;
++    }
++    const std::uint64_t modifier = gbm_bo_get_modifier(bo);
++    auto* params = zwp_linux_dmabuf_v1_create_params(owner.m_globals.dmabuf());
++    for (int plane = 0; plane < gbm_bo_get_plane_count(bo); ++plane) {
++      const int fd = gbm_bo_get_fd_for_plane(bo, plane);
++      if (fd < 0) {
++        zwp_linux_buffer_params_v1_destroy(params);
++        return false;
++      }
++      zwp_linux_buffer_params_v1_add(
++          params, fd, static_cast<std::uint32_t>(plane), gbm_bo_get_offset(bo, plane),
++          gbm_bo_get_stride_for_plane(bo, plane), static_cast<std::uint32_t>(modifier >> 32U),
++          static_cast<std::uint32_t>(modifier & 0xffffffffU)
++      );
++      close(fd);
++    }
++    buffer = zwp_linux_buffer_params_v1_create_immed(params, width, height, format, 0);
++    zwp_linux_buffer_params_v1_destroy(params);
++    bufferWidth = width;
++    bufferHeight = height;
++    return buffer != nullptr;
++  }
++
++  bool importBuffer() {
++    static const auto createImage = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(eglGetProcAddress("eglCreateImageKHR"));
++    static const auto imageToTexture =
++        reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(eglGetProcAddress("glEGLImageTargetTexture2DOES"));
++    if (createImage == nullptr || imageToTexture == nullptr) {
++      return false;
++    }
++    static constexpr std::array<std::array<EGLint, 5>, kMaxPlanes> kPlaneKeys{{
++        {EGL_DMA_BUF_PLANE0_FD_EXT, EGL_DMA_BUF_PLANE0_OFFSET_EXT, EGL_DMA_BUF_PLANE0_PITCH_EXT,
++         EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT},
++        {EGL_DMA_BUF_PLANE1_FD_EXT, EGL_DMA_BUF_PLANE1_OFFSET_EXT, EGL_DMA_BUF_PLANE1_PITCH_EXT,
++         EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT},
++        {EGL_DMA_BUF_PLANE2_FD_EXT, EGL_DMA_BUF_PLANE2_OFFSET_EXT, EGL_DMA_BUF_PLANE2_PITCH_EXT,
++         EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT},
++        {EGL_DMA_BUF_PLANE3_FD_EXT, EGL_DMA_BUF_PLANE3_OFFSET_EXT, EGL_DMA_BUF_PLANE3_PITCH_EXT,
++         EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT},
++    }};
++    const std::uint64_t modifier = gbm_bo_get_modifier(bo);
++    std::vector<EGLint> attributes{EGL_WIDTH,
++                                   bufferWidth,
++                                   EGL_HEIGHT,
++                                   bufferHeight,
++                                   EGL_LINUX_DRM_FOURCC_EXT,
++                                   static_cast<EGLint>(gbm_bo_get_format(bo))};
++    std::vector<int> fds;
++    for (int plane = 0; plane < gbm_bo_get_plane_count(bo); ++plane) {
++      const auto& keys = kPlaneKeys[static_cast<std::size_t>(plane)];
++      const int fd = gbm_bo_get_fd_for_plane(bo, plane);
++      fds.push_back(fd);
++      attributes.insert(
++          attributes.end(),
++          {keys[0], fd, keys[1], static_cast<EGLint>(gbm_bo_get_offset(bo, plane)), keys[2],
++           static_cast<EGLint>(gbm_bo_get_stride_for_plane(bo, plane))}
++      );
++      if (modifier != DRM_FORMAT_MOD_INVALID) {
++        attributes.insert(
++            attributes.end(),
++            {keys[3], static_cast<EGLint>(modifier & 0xffffffffU), keys[4], static_cast<EGLint>(modifier >> 32U)}
++        );
++      }
++    }
++    attributes.push_back(EGL_NONE);
++    image = createImage(eglGetCurrentDisplay(), EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attributes.data());
++    for (const int fd : fds) {
++      if (fd >= 0) {
++        close(fd);
++      }
++    }
++    if (image == EGL_NO_IMAGE_KHR) {
++      return false;
++    }
++    bufferTexture = makeTexture();
++    imageToTexture(GL_TEXTURE_2D, image);
++    return true;
++  }
++
++  void start() {
++    if (frame != nullptr || isFailed || isDirty) {
++      return;
++    }
++    wanted = true;
++    if (!constrained) {
++      return; // goes out as soon as the constraints are in
++    }
++    if (buffer != nullptr && (bufferWidth != width || bufferHeight != height)) {
++      if (bufferTexture != 0 && eglGetCurrentContext() == EGL_NO_CONTEXT) {
++        return; // the next upload() replaces it with the context current
++      }
++      releaseBuffer();
++    }
++    if (buffer == nullptr && !createBuffer()) {
++      fail("no GPU buffer for the copy");
++      return;
++    }
++    wanted = false;
++    frame = ext_image_copy_capture_session_v1_create_frame(session);
++    ext_image_copy_capture_frame_v1_add_listener(frame, &kFrameListener, this);
++    ext_image_copy_capture_frame_v1_attach_buffer(frame, buffer);
++    ext_image_copy_capture_frame_v1_damage_buffer(frame, 0, 0, bufferWidth, bufferHeight);
++    ext_image_copy_capture_frame_v1_capture(frame);
++    requestedMs = nowMs();
++  }
++
++  static ToplevelLiveStreamImpl& self(void* data) { return *static_cast<ToplevelLiveStreamImpl*>(data); }
++
++  static void onSize(void* data, ext_image_copy_capture_session_v1*, std::uint32_t w, std::uint32_t h) {
++    self(data).beginConstraints();
++    self(data).width = static_cast<int>(w);
++    self(data).height = static_cast<int>(h);
++  }
++  static void onShmFormat(void* data, ext_image_copy_capture_session_v1*, std::uint32_t) {
++    self(data).beginConstraints();
++  }
++  static void onDevice(void* data, ext_image_copy_capture_session_v1*, wl_array* device) {
++    self(data).beginConstraints();
++    dev_t id = 0;
++    if (device != nullptr && device->size == sizeof(id)) {
++      std::memcpy(&id, device->data, sizeof(id));
++    }
++    self(data).deviceId = id;
++  }
++  static void onFormat(void* data, ext_image_copy_capture_session_v1*, std::uint32_t fourcc, wl_array* mods) {
++    auto& stream = self(data);
++    stream.beginConstraints();
++    const auto rank = [](std::uint32_t f) {
++      return f == DRM_FORMAT_ARGB8888 ? 3 : f == DRM_FORMAT_ABGR8888 ? 2 : f == DRM_FORMAT_XRGB8888 ? 1 : 0;
++    };
++    if (stream.format != 0 && rank(fourcc) <= rank(stream.format)) {
++      return;
++    }
++    stream.format = fourcc;
++    stream.modifiers.assign(mods->size / sizeof(std::uint64_t), 0);
++    if (!stream.modifiers.empty()) {
++      std::memcpy(stream.modifiers.data(), mods->data, stream.modifiers.size() * sizeof(std::uint64_t));
++    }
++    std::erase(stream.modifiers, DRM_FORMAT_MOD_INVALID);
++  }
++  static void onDone(void* data, ext_image_copy_capture_session_v1*) {
++    auto& stream = self(data);
++    stream.collecting = false;
++    stream.constrained = true;
++    if (stream.wanted) {
++      stream.start();
++    }
++  }
++  static void onStopped(void* data, ext_image_copy_capture_session_v1*) { self(data).fail("the session has stopped"); }
++
++  static void onTransform(void*, ext_image_copy_capture_frame_v1*, std::uint32_t) {}
++  static void
++  onDamage(void*, ext_image_copy_capture_frame_v1*, std::int32_t, std::int32_t, std::int32_t, std::int32_t) {}
++  static void onTime(void*, ext_image_copy_capture_frame_v1*, std::uint32_t, std::uint32_t, std::uint32_t) {}
++  static void onFrameReady(void* data, ext_image_copy_capture_frame_v1* done) {
++    auto& stream = self(data);
++    ext_image_copy_capture_frame_v1_destroy(done);
++    stream.frame = nullptr;
++    stream.failures = 0;
++    stream.isDirty = true;
++    if (stream.onReady) {
++      stream.onReady();
++    }
++  }
++  static void onFrameFailed(void* data, ext_image_copy_capture_frame_v1* done, std::uint32_t reason) {
++    auto& stream = self(data);
++    ext_image_copy_capture_frame_v1_destroy(done);
++    stream.frame = nullptr;
++    if (reason == EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED || ++stream.failures > 5) {
++      stream.fail("the compositor could not copy the window");
++      return;
++    }
++    // A resized window: new constraints are on the way or already here.
++    if (reason == EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS && stream.onReady) {
++      stream.onReady();
++    }
++  }
++
++  static constexpr ext_image_copy_capture_session_v1_listener kSessionListener{
++      .buffer_size = onSize,
++      .shm_format = onShmFormat,
++      .dmabuf_device = onDevice,
++      .dmabuf_format = onFormat,
++      .done = onDone,
++      .stopped = onStopped,
++  };
++  static constexpr ext_image_copy_capture_frame_v1_listener kFrameListener{
++      .transform = onTransform,
++      .damage = onDamage,
++      .presentation_time = onTime,
++      .ready = onFrameReady,
++      .failed = onFrameFailed,
++  };
++
++  bool draw() {
++    if (bufferTexture == 0 && !importBuffer()) {
++      fail("the copy cannot be used as a texture");
++      return false;
++    }
++    if (!owner.ensureProgram()) {
++      fail("the scaling program does not build");
++      return false;
++    }
++    const float scale = std::min(
++        {1.0F, static_cast<float>(targetWidth) / static_cast<float>(bufferWidth),
++         static_cast<float>(targetHeight) / static_cast<float>(bufferHeight)}
++    );
++    const int w = std::max(1, static_cast<int>(std::lround(static_cast<float>(bufferWidth) * scale)));
++    const int h = std::max(1, static_cast<int>(std::lround(static_cast<float>(bufferHeight) * scale)));
++
++    GLint previousFramebuffer = 0;
++    std::array<GLint, 4> viewport{};
++    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previousFramebuffer);
++    glGetIntegerv(GL_VIEWPORT, viewport.data());
++    const GLboolean blend = glIsEnabled(GL_BLEND);
++    const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
++    glDisable(GL_BLEND);
++    glDisable(GL_SCISSOR_TEST);
++    glActiveTexture(GL_TEXTURE0);
++
++    const bool created = previewTexture == 0;
++    if (created) {
++      previewTexture = makeTexture();
++      glGenFramebuffers(1, &previewFramebuffer);
++    }
++    glBindFramebuffer(GL_FRAMEBUFFER, previewFramebuffer);
++    if (w != previewWidth || h != previewHeight) {
++      glBindTexture(GL_TEXTURE_2D, previewTexture);
++      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++      if (created) {
++        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, previewTexture, 0);
++      }
++      previewWidth = w;
++      previewHeight = h;
++      ++generation;
++    }
++
++    static constexpr std::array<GLfloat, 8> kQuad{0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F, 1.0F};
++    glViewport(0, 0, w, h);
++    glUseProgram(owner.m_program);
++    glBindTexture(GL_TEXTURE_2D, bufferTexture);
++    glUniform1i(owner.m_samplerLocation, 0);
++    // A quarter of a destination pixel, in source coordinates; nothing at 1:1.
++    const float spread = scale < 0.999F ? 0.25F : 0.0F;
++    glUniform2f(owner.m_stepLocation, spread / static_cast<float>(w), spread / static_cast<float>(h));
++    const auto position = static_cast<GLuint>(owner.m_positionLocation);
++    glVertexAttribPointer(position, 2, GL_FLOAT, GL_FALSE, 0, kQuad.data());
++    glEnableVertexAttribArray(position);
++    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++    glDisableVertexAttribArray(position);
++
++    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(previousFramebuffer));
++    glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
++    if (blend != GL_FALSE) {
++      glEnable(GL_BLEND);
++    }
++    if (scissor != GL_FALSE) {
++      glEnable(GL_SCISSOR_TEST);
++    }
++    everReady = true;
++    return true;
++  }
++};
++
++ToplevelLiveCapture::Stream::Stream(
++    ToplevelLiveCapture& owner, ext_foreign_toplevel_handle_v1* handle, std::function<void()> onReady
++)
++    : m_impl(std::make_unique<ToplevelLiveStreamImpl>(owner, std::move(onReady))) {
++  if (!owner.available() || handle == nullptr) {
++    m_impl->isFailed = true;
++    return;
++  }
++  m_impl->source = ext_foreign_toplevel_image_capture_source_manager_v1_create_source(
++      owner.m_globals.foreignToplevelSourceManager(), handle
++  );
++  m_impl->session =
++      ext_image_copy_capture_manager_v1_create_session(owner.m_globals.copyCaptureManager(), m_impl->source, 0);
++  ext_image_copy_capture_session_v1_add_listener(
++      m_impl->session, &ToplevelLiveStreamImpl::kSessionListener, m_impl.get()
++  );
++}
++
++ToplevelLiveCapture::Stream::~Stream() = default;
++
++void ToplevelLiveCapture::Stream::setTarget(int width, int height) {
++  m_impl->targetWidth = std::max(m_impl->targetWidth, width);
++  m_impl->targetHeight = std::max(m_impl->targetHeight, height);
++}
++
++void ToplevelLiveCapture::Stream::request() { m_impl->start(); }
++
++bool ToplevelLiveCapture::Stream::upload() {
++  if (!m_impl->isDirty || m_impl->isFailed) {
++    return false;
++  }
++  m_impl->isDirty = false;
++  return m_impl->draw();
++}
++
++bool ToplevelLiveCapture::Stream::pending() const noexcept { return m_impl->frame != nullptr || m_impl->wanted; }
++bool ToplevelLiveCapture::Stream::failed() const noexcept { return m_impl->isFailed; }
++bool ToplevelLiveCapture::Stream::dirty() const noexcept { return m_impl->isDirty; }
++double ToplevelLiveCapture::Stream::lastRequestMs() const noexcept { return m_impl->requestedMs; }
++
++TextureHandle ToplevelLiveCapture::Stream::texture() const noexcept {
++  if (!m_impl->everReady) {
++    return {};
++  }
++  return TextureHandle{
++      .id = TextureId(m_impl->previewTexture),
++      .width = m_impl->previewWidth,
++      .height = m_impl->previewHeight,
++      .sourceWidth = m_impl->bufferWidth,
++      .sourceHeight = m_impl->bufferHeight,
++      .generation = m_impl->generation,
++  };
++}
++
++ToplevelLiveCapture::ToplevelLiveCapture(WaylandConnection& wayland)
++    : m_wayland(wayland), m_globals(wayland.extension<ImageCaptureGlobals>()) {}
++
++ToplevelLiveCapture::~ToplevelLiveCapture() {
++  if (m_gbm != nullptr) {
++    gbm_device_destroy(m_gbm);
++  }
++  if (m_fd >= 0) {
++    close(m_fd);
++  }
++}
++
++bool ToplevelLiveCapture::available() const noexcept {
++  return m_globals.copyCaptureManager() != nullptr
++      && m_globals.foreignToplevelSourceManager() != nullptr
++      && m_globals.dmabuf() != nullptr;
++}
++
++void ToplevelLiveCapture::reset() {
++  if (m_program != 0) {
++    glDeleteProgram(m_program);
++    m_program = 0;
++  }
++  if (m_gbm != nullptr) {
++    gbm_device_destroy(m_gbm);
++    m_gbm = nullptr;
++  }
++  if (m_fd >= 0) {
++    close(m_fd);
++    m_fd = -1;
++  }
++  m_deviceFailed = false;
++}
++
++// Only the GPU the compositor itself draws on is opened, so the other one keeps sleeping.
++gbm_device* ToplevelLiveCapture::device(std::uint64_t deviceId) {
++  if (m_gbm != nullptr || m_deviceFailed) {
++    return m_gbm;
++  }
++  m_deviceFailed = true;
++  drmDevicePtr info = nullptr;
++  if (drmGetDeviceFromDevId(static_cast<dev_t>(deviceId), 0, &info) != 0 || info == nullptr) {
++    return nullptr;
++  }
++  if ((info->available_nodes & (1 << DRM_NODE_RENDER)) != 0) {
++    m_fd = open(info->nodes[DRM_NODE_RENDER], O_RDWR | O_CLOEXEC);
++  }
++  drmFreeDevice(&info);
++  if (m_fd < 0) {
++    return nullptr;
++  }
++  m_gbm = gbm_create_device(m_fd);
++  m_deviceFailed = m_gbm == nullptr;
++  return m_gbm;
++}
++
++bool ToplevelLiveCapture::ensureProgram() {
++  if (m_program != 0) {
++    return true;
++  }
++  const GLuint vertex = compileShader(GL_VERTEX_SHADER, kVertex);
++  const GLuint fragment = compileShader(GL_FRAGMENT_SHADER, kFragment);
++  if (vertex == 0 || fragment == 0) {
++    glDeleteShader(vertex);
++    glDeleteShader(fragment);
++    return false;
++  }
++  m_program = glCreateProgram();
++  glAttachShader(m_program, vertex);
++  glAttachShader(m_program, fragment);
++  glLinkProgram(m_program);
++  glDeleteShader(vertex);
++  glDeleteShader(fragment);
++  GLint ok = 0;
++  glGetProgramiv(m_program, GL_LINK_STATUS, &ok);
++  if (ok == 0) {
++    glDeleteProgram(m_program);
++    m_program = 0;
++    return false;
++  }
++  m_positionLocation = glGetAttribLocation(m_program, "a_position");
++  m_samplerLocation = glGetUniformLocation(m_program, "u_texture");
++  m_stepLocation = glGetUniformLocation(m_program, "u_step");
++  return true;
++}
+diff --git a/src/capture/toplevel_live_capture.h b/src/capture/toplevel_live_capture.h
+new file mode 100644
+index 0000000..3da5f2e
+--- /dev/null
++++ b/src/capture/toplevel_live_capture.h
+@@ -0,0 +1,70 @@
++#pragma once
++
++#include "render/core/texture_handle.h"
++
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <vector>
++
++class ImageCaptureGlobals;
++class WaylandConnection;
++struct ext_foreign_toplevel_handle_v1;
++struct gbm_device;
++struct ToplevelLiveStreamImpl;
++
++// galaxybook6: live window previews that never leave the GPU. The compositor copies a window into a dmabuf, which is
++// then scaled down into a texture of the preview's size. Everything is created on first use and freed by reset().
++class ToplevelLiveCapture {
++public:
++  // One window. All GL work happens in upload() and in the destructor of a stream that has textures; the owner keeps
++  // a context of the shell's share group current for both.
++  class Stream {
++  public:
++    Stream(ToplevelLiveCapture& owner, ext_foreign_toplevel_handle_v1* handle, std::function<void()> onReady);
++    ~Stream();
++    Stream(const Stream&) = delete;
++    Stream& operator=(const Stream&) = delete;
++
++    // Longest preview size in physical pixels. The texture grows at the next upload, it never shrinks.
++    void setTarget(int width, int height);
++    // Asks for one more copy. The compositor delivers it with its next output frame, so nothing happens on a still
++    // screen. No-op while a copy is pending, waits for upload() or the stream has failed.
++    void request();
++    // Scales the last copy down. True when the texture changed.
++    bool upload();
++
++    [[nodiscard]] bool pending() const noexcept;
++    [[nodiscard]] bool failed() const noexcept;
++    [[nodiscard]] bool dirty() const noexcept;
++    [[nodiscard]] TextureHandle texture() const noexcept;
++    [[nodiscard]] double lastRequestMs() const noexcept;
++
++  private:
++    std::unique_ptr<ToplevelLiveStreamImpl> m_impl;
++  };
++
++  explicit ToplevelLiveCapture(WaylandConnection& wayland);
++  ~ToplevelLiveCapture();
++  ToplevelLiveCapture(const ToplevelLiveCapture&) = delete;
++  ToplevelLiveCapture& operator=(const ToplevelLiveCapture&) = delete;
++
++  [[nodiscard]] bool available() const noexcept;
++  // Frees the scaling program and the GPU device. Streams must be gone; the context must be current.
++  void reset();
++
++private:
++  friend struct ToplevelLiveStreamImpl;
++  gbm_device* device(std::uint64_t deviceId);
++  bool ensureProgram();
++
++  WaylandConnection& m_wayland;
++  ImageCaptureGlobals& m_globals;
++  gbm_device* m_gbm = nullptr;
++  int m_fd = -1;
++  bool m_deviceFailed = false;
++  std::uint32_t m_program = 0;
++  int m_positionLocation = -1;
++  int m_samplerLocation = -1;
++  int m_stepLocation = -1;
++};
+diff --git a/src/cli/schema_msg.h b/src/cli/schema_msg.h
+index c0f50f0..0b4d914 100644
+--- a/src/cli/schema_msg.h
++++ b/src/cli/schema_msg.h
+@@ -277,6 +277,10 @@ namespace noctalia::cli {
+       Positional{"scope", {}, kMsgWindowSwitcherScopeChoices, false, false, false},
+       Positional{"direction", {}, kMsgWindowSwitcherDirectionChoices, false, false, false},
+   };
++  inline constexpr std::array<std::string_view, 3> kMsgOverviewActionChoices{"open", "close", "toggle"};
++  inline constexpr std::array kMsgOverviewPositionals{
++      Positional{"action", {}, kMsgOverviewActionChoices, false, false, false},
++  };
+   inline constexpr std::array kMsgWorkspaceAlertAddPositionals{
+       Positional{"workspace", {}, {}, true, false, false},
+   };
+@@ -689,6 +693,14 @@ namespace noctalia::cli {
+     inline constexpr Command osdShow{"osd-show", "Show a custom OSD popup", {}, {},
+                                      {},         kMsgOsdShowPositionals,    {}, false};
+     inline constexpr Command osdToggle{"osd-toggle", "Toggle OSD popups", {}, {}, {}, {}, {}, false};
++    inline constexpr Command overview{"overview",
++                                      "Open or close the overview of the focused monitor (Hyprland)",
++                                      {},
++                                      {},
++                                      {},
++                                      kMsgOverviewPositionals,
++                                      {},
++                                      false};
+     inline constexpr Command panelClose{
+         "panel-close",
+         "Close the active panel, or close the named panel if it is active",
+@@ -1032,6 +1044,7 @@ namespace noctalia::cli {
+       msg::osdEnable,
+       msg::osdShow,
+       msg::osdToggle,
++      msg::overview,
+       msg::panelClose,
+       msg::panelOpen,
+       msg::panelToggle,
+diff --git a/src/compositors/compositor_platform.cpp b/src/compositors/compositor_platform.cpp
+index f2c6de1..65b241d 100644
+--- a/src/compositors/compositor_platform.cpp
++++ b/src/compositors/compositor_platform.cpp
+@@ -1183,6 +1183,10 @@ void CompositorPlatform::setToplevelChangeCallback(ChangeCallback callback) {
+   m_toplevelChangeCallback = std::move(callback);
+ }
+ 
++compositors::hyprland::HyprlandRuntime& CompositorPlatform::hyprlandRuntime() const {
++  return m_runtimeRegistry->hyprland();
++}
++
+ void CompositorPlatform::bindHyprlandToplevelMappingManager(hyprland_toplevel_mapping_manager_v1* manager) {
+   if (manager == nullptr) {
+     if (m_hyprlandToplevelMapping != nullptr) {
+diff --git a/src/compositors/compositor_platform.h b/src/compositors/compositor_platform.h
+index 43921ab..7b20d99 100644
+--- a/src/compositors/compositor_platform.h
++++ b/src/compositors/compositor_platform.h
+@@ -39,6 +39,7 @@ namespace compositors::kde {
+ }
+ 
+ namespace compositors::hyprland {
++  class HyprlandRuntime;
+   class HyprlandToplevelMapping;
+ }
+ 
+@@ -147,6 +148,8 @@ public:
+   void activateKdeWindow(const std::string& title, const std::string& appId, const std::string& uuid = {});
+ 
+   void setToplevelChangeCallback(ChangeCallback callback);
++  // The live connection to Hyprland; only meaningful when it is the running compositor.
++  compositors::hyprland::HyprlandRuntime& hyprlandRuntime() const;
+   void bindHyprlandToplevelMappingManager(hyprland_toplevel_mapping_manager_v1* manager);
+   void syncHyprlandToplevelMappings();
+   std::optional<std::string> compositorWindowIdForToplevel(zwlr_foreign_toplevel_handle_v1* handle) const;
+diff --git a/src/shell/overview/workspace_overview.cpp b/src/shell/overview/workspace_overview.cpp
+new file mode 100644
+index 0000000..b5ff67e
+--- /dev/null
++++ b/src/shell/overview/workspace_overview.cpp
+@@ -0,0 +1,1707 @@
++#include "shell/overview/workspace_overview.h"
++
++#include "capture/toplevel_live_capture.h"
++#include "cli/schema_msg.h"
++#include "compositors/compositor_detect.h"
++#include "compositors/compositor_platform.h"
++#include "compositors/hyprland/hyprland_event_handler.h"
++#include "compositors/hyprland/hyprland_runtime.h"
++#include "compositors/hyprland/hyprland_window_id.h"
++#include "config/config_service.h"
++#include "core/deferred_call.h"
++#include "core/log.h"
++#include "core/ui_phase.h"
++#include "cursor-shape-v1-client-protocol.h"
++#include "ipc/ipc_service.h"
++#include "render/core/renderer.h"
++#include "render/render_context.h"
++#include "render/scene/node.h"
++#include "shell/lockscreen/lock_screen.h"
++#include "shell/wallpaper/wallpaper_geometry.h"
++#include "shell/wayland/layer_surface.h"
++#include "system/app_identity.h"
++#include "system/desktop_entry.h"
++#include "ui/builders.h"
++#include "ui/controls/box.h"
++#include "ui/controls/glyph.h"
++#include "ui/controls/image.h"
++#include "ui/controls/label.h"
++#include "ui/palette.h"
++#include "ui/style.h"
++#include "wayland/wayland_connection.h"
++
++#include <algorithm>
++#include <charconv>
++#include <chrono>
++#include <cmath>
++#include <format>
++#include <linux/input-event-codes.h>
++#include <nlohmann/json.hpp>
++#include <optional>
++#include <wayland-client-protocol.h>
++
++namespace {
++
++  constexpr Logger kLog("overview");
++
++  // Finger travel (libinput units) for the whole way and for one workspace.
++  constexpr float kTravel = 260.0F;
++  constexpr float kSlideTravel = 420.0F;
++  constexpr float kOpenMs = 240.0F;
++  constexpr float kCloseMs = 200.0F;
++  constexpr float kSlideMs = 260.0F;
++  constexpr float kRelayoutMs = 200.0F;
++  // Previews are live at up to 30 frames a second; a still window costs nothing.
++  constexpr double kCaptureIntervalMs = 33.0;
++  // The first frame waits for its previews this long at most.
++  constexpr int kShowDeadlineMs = 120;
++  // The real desktop fades into the overview over the first part of the way: windows start exactly where they are,
++  // only their borders and shadows differ.
++  constexpr float kFadePart = 0.12F;
++  constexpr float kScrim = 0.45F;
++  constexpr float kCaption = 34.0F;
++  constexpr float kGap = 26.0F;
++  constexpr float kSide = 44.0F;
++  constexpr float kStripTop = 16.0F;
++  constexpr float kDeskLabel = 24.0F;
++  constexpr float kDragScale = 0.45F;
++  constexpr float kCloseSize = 28.0F;
++
++  float mix(float a, float b, float t) { return a + (b - a) * t; }
++  double nowMs() {
++    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
++  }
++  float parseFloat(std::string_view text) {
++    float value = 0.0F;
++    const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
++    return result.ec == std::errc{} && std::isfinite(value) ? value : 0.0F;
++  }
++
++  Image* addImage(Node& parent, float width, float height) {
++    auto image = std::make_unique<Image>();
++    image->setParticipatesInLayout(false);
++    image->setFit(ImageFit::Stretch);
++    image->setSize(width, height);
++    return static_cast<Image*>(parent.addChild(std::move(image)));
++  }
++
++  // Its first frame does not wait for icons to be decoded.
++  class OverviewSurface final : public LayerSurface {
++  public:
++    OverviewSurface(WaylandConnection& connection, LayerSurfaceConfig config)
++        : LayerSurface(connection, std::move(config)) {
++      setHoldFirstFrameForPendingContent(false);
++    }
++  };
++
++} // namespace
++
++class WorkspaceOverview::Events final : public compositors::hyprland::HyprlandEventHandler {
++public:
++  Events(compositors::hyprland::HyprlandRuntime& runtime, WorkspaceOverview& owner)
++      : HyprlandEventHandler(runtime), m_owner(owner) {}
++  void handleEvent(std::string_view event, std::string_view data) override {
++    if (event == "custom" && data.starts_with("overview ")) {
++      m_owner.onGesture(data.substr(9));
++    }
++  }
++  [[nodiscard]] compositors::hyprland::HyprlandRuntime& runtime() const { return m_runtime; }
++
++private:
++  WorkspaceOverview& m_owner;
++};
++
++struct WorkspaceOverview::Window {
++  std::string address;
++  std::string title;
++  std::string appId;
++  int desk = -1;
++  bool floating = false;
++  int focusOrder = 0;
++  bool seen = false;
++  Rect real;
++  // Place in the grid; `from` is where the last relayout found the preview, `t` is the way from there to `cell`.
++  Rect cell;
++  Rect from;
++  float t = 1.0F;
++  bool placed = false;
++
++  std::unique_ptr<ToplevelLiveCapture::Stream> stream;
++  TextureHandle bound;
++
++  Node* root = nullptr;
++  Box* frame = nullptr;
++  Box* back = nullptr;
++  Image* image = nullptr;
++  Node* caption = nullptr;
++  Box* captionBack = nullptr;
++  Label* label = nullptr;
++  Image* icon = nullptr;
++  Node* close = nullptr;
++  Box* mini = nullptr;
++  Image* miniImage = nullptr;
++  float captionWidth = 0.0F;
++};
++
++struct WorkspaceOverview::Desk {
++  int id = 0;
++  std::string name;
++  Node* page = nullptr;
++  Node* tile = nullptr;
++  Box* border = nullptr;
++  Image* wallpaper = nullptr;
++  Label* label = nullptr;
++};
++
++struct WorkspaceOverview::Scene {
++  std::unique_ptr<Node> root;
++  Node* content = nullptr;
++  Box* fallback = nullptr;
++  Image* wallpaper = nullptr;
++  Box* scrim = nullptr;
++  Node* strip = nullptr;
++  Label* empty = nullptr;
++};
++
++WorkspaceOverview::WorkspaceOverview() = default;
++WorkspaceOverview::~WorkspaceOverview() { abort(); }
++
++void WorkspaceOverview::initialize(
++    WaylandConnection& wayland, RenderContext* renderContext, CompositorPlatform& platform, ConfigService* config,
++    SharedTextureCache* textureCache, const LockScreen* lockScreen
++) {
++  m_wayland = &wayland;
++  m_renderContext = renderContext;
++  m_platform = &platform;
++  m_config = config;
++  m_textureCache = textureCache;
++  m_lockScreen = lockScreen;
++  if (compositors::isHyprland()) {
++    m_events = std::make_unique<Events>(platform.hyprlandRuntime(), *this);
++  }
++}
++
++void WorkspaceOverview::registerIpc(IpcService& ipc) {
++  ipc.bind(noctalia::cli::msg::overview, [this](const std::string& args) -> std::string {
++    if (m_events == nullptr) {
++      return "error: the overview needs Hyprland\n";
++    }
++    if (args == "open") {
++      open();
++    } else if (args == "close") {
++      close();
++    } else if (args.empty() || args == "toggle") {
++      if (isActive() && m_phase != Phase::Closing) {
++        close();
++      } else {
++        open();
++      }
++    } else {
++      return "error: expected open, close or toggle\n";
++    }
++    return "ok\n";
++  });
++}
++
++// ── Gesture and phases ────────────────────────────────────────────────────────
++
++void WorkspaceOverview::onGesture(std::string_view data) {
++  const auto space = data.find(' ');
++  const std::string_view verb = data.substr(0, space);
++  const std::string_view arg = space == std::string_view::npos ? std::string_view{} : data.substr(space + 1);
++
++  if (verb == "begin") {
++    const bool up = arg == "up";
++    if (m_phase == Phase::Closed) {
++      if (!up || !start(true)) {
++        return;
++      }
++    } else if (m_phase == Phase::Closing && !m_chosen.empty()) {
++      return; // a window has been picked, let it arrive
++    }
++    m_animations.cancel(m_progressAnim);
++    m_progressAnim = 0;
++    m_phase = Phase::Tracking;
++    m_trackBase = m_progress;
++    m_trackUp = up;
++    return;
++  }
++  if (verb == "move" && m_phase == Phase::Tracking) {
++    m_progress = std::clamp(m_trackBase + parseFloat(arg) / kTravel, 0.0F, 1.0F);
++    redraw();
++    return;
++  }
++  if (verb == "side" && m_phase == Phase::Tracking) {
++    // The fingers went sideways after all: the neighbouring workspace. Done here, because Hyprland returns to the old
++    // one together with the keyboard when the overview lets go of it.
++    switchWorkspace(m_current + (arg == "next" ? 1 : -1));
++    return;
++  }
++  if (verb == "end" && m_phase == Phase::Tracking) {
++    // Not far enough: back to where the fingers started.
++    if (arg == "1" ? m_trackUp : m_trackBase > 0.5F) {
++      open();
++    } else {
++      close();
++    }
++    return;
++  }
++  if (m_phase == Phase::Closed || m_phase == Phase::Closing || m_desks.empty()) {
++    return;
++  }
++  if (verb == "slide") {
++    if (!m_sliding) {
++      m_animations.cancel(m_scrollAnim);
++      m_scrollAnim = 0;
++      m_sliding = true;
++      m_slideBase = m_scroll;
++      endDrag(false);
++    }
++    m_scroll = std::clamp(m_slideBase - parseFloat(arg) / kSlideTravel, 0.0F, static_cast<float>(m_desks.size() - 1));
++    redraw();
++    return;
++  }
++  if (verb == "slide-end" && m_sliding) {
++    m_sliding = false;
++    const float moved = -parseFloat(arg) / kSlideTravel;
++    int target = m_current;
++    if (std::abs(moved) >= 0.3F) {
++      target += moved > 0.0F ? std::max(1, static_cast<int>(std::lround(moved)))
++                             : std::min(-1, static_cast<int>(std::lround(moved)));
++    }
++    switchWorkspace(target);
++  }
++}
++
++bool WorkspaceOverview::start(bool tracking) {
++  if (m_events == nullptr || m_renderContext == nullptr || (m_lockScreen != nullptr && m_lockScreen->isActive())) {
++    return false;
++  }
++  m_capture = std::make_unique<ToplevelLiveCapture>(*m_wayland);
++  if (!readCompositor() || !createSurface()) {
++    abort();
++    return false;
++  }
++  ++m_session;
++  m_phase = tracking ? Phase::Tracking : Phase::Opening;
++  m_progress = 0.0F;
++  m_scroll = static_cast<float>(m_current);
++  m_startDesk = m_desks[static_cast<std::size_t>(m_current)].id;
++  m_shown = false;
++  loadWallpaper();
++  // The first copy of a session makes the compositor draw a frame, so this works on a still screen as well.
++  for (auto& [address, window] : m_windows) {
++    if (window->desk == m_current && window->stream != nullptr) {
++      window->stream->request();
++    }
++  }
++  m_showTimer.start(std::chrono::milliseconds(kShowDeadlineMs), [this] { redraw(); });
++  return true;
++}
++
++void WorkspaceOverview::open() {
++  if (m_phase == Phase::Closed && !start(false)) {
++    return;
++  }
++  if (m_phase == Phase::Closing) {
++    m_chosen.clear();
++    m_returnDesk.clear();
++    m_surface->setClickThrough(false);
++    m_surface->setKeyboardInteractivity(LayerShellKeyboard::Exclusive);
++  }
++  m_phase = Phase::Opening;
++  if (m_shown) {
++    settle(1.0F);
++  }
++}
++
++void WorkspaceOverview::close() {
++  if (m_phase == Phase::Closed || m_phase == Phase::Closing) {
++    return;
++  }
++  beginClosing();
++}
++
++void WorkspaceOverview::beginClosing() {
++  endDrag(false);
++  m_phase = Phase::Closing;
++  if (!m_shown) {
++    const auto session = m_session;
++    DeferredCall::callLater([this, session] {
++      if (m_session == session && m_phase == Phase::Closing) {
++        finishClose();
++      }
++    });
++    return;
++  }
++  // Hyprland gives the keyboard back to the window that had it, together with its workspace. When the workspace has
++  // changed since the start, that would undo the switch: name the window to return to.
++  if (m_chosen.empty() && m_desks[static_cast<std::size_t>(m_current)].id != m_startDesk) {
++    const Window* recent = nullptr;
++    for (const auto& [address, window] : m_windows) {
++      if (window->desk == m_current && (recent == nullptr || window->focusOrder < recent->focusOrder)) {
++        recent = window.get();
++      }
++    }
++    m_returnDesk = target(m_desks[static_cast<std::size_t>(m_current)]);
++    if (recent != nullptr) {
++      focusLater(recent->address);
++    }
++  }
++  // From here on the desktop below takes the input.
++  m_surface->setKeyboardInteractivity(LayerShellKeyboard::None);
++  m_surface->setClickThrough(true);
++  settle(0.0F);
++}
++
++void WorkspaceOverview::settle(float target) {
++  m_animations.cancel(m_progressAnim);
++  m_progressAnim = 0;
++  const float way = std::abs(target - m_progress);
++  const float full = target > 0.5F ? kOpenMs : kCloseMs;
++  const auto session = m_session;
++  const auto done = [this, session, target] {
++    if (m_session != session) {
++      return;
++    }
++    m_progressAnim = 0;
++    if (target > 0.5F) {
++      m_phase = Phase::Open;
++      redraw();
++    } else {
++      DeferredCall::callLater([this, session] {
++        if (m_session == session && m_phase == Phase::Closing) {
++          finishClose();
++        }
++      });
++    }
++  };
++  if (way < 0.001F) {
++    m_progress = target;
++    done();
++    return;
++  }
++  m_progressAnim = m_animations.animate(
++      m_progress, target, std::max(80.0F, full * std::sqrt(way)), Easing::EaseOutCubic,
++      [this](float value) {
++        m_progress = value;
++        redraw();
++      },
++      done
++  );
++  redraw();
++}
++
++void WorkspaceOverview::finishClose() {
++  const std::string chosen = m_chosen;
++  const std::string returnTo = m_returnDesk;
++  abort();
++  if (m_events == nullptr) {
++    return;
++  }
++  if (chosen.empty() && returnTo.empty()) {
++    return;
++  }
++  // When the surface goes away Hyprland returns the focus to the window that had it before (a fullscreen one stays on
++  // top). Check the result once that has happened.
++  const auto session = m_session;
++  m_focusTimer.start(std::chrono::milliseconds(40), [this, session, chosen, returnTo] {
++    if (m_session != session) {
++      return;
++    }
++    if (chosen.empty()) {
++      dispatch(std::format("hl.dsp.focus({{ workspace = \"{}\" }})", returnTo));
++      return;
++    }
++    const auto focused = m_platform->focusedCompositorWindowId();
++    if (!focused.has_value()
++        || compositors::hyprland::normalizeWindowId(*focused) != compositors::hyprland::normalizeWindowId(chosen)) {
++      dispatch(std::format("hl.dsp.focus({{ window = \"address:{}\" }})", chosen));
++    }
++  });
++}
++
++void WorkspaceOverview::abort() {
++  ++m_session;
++  m_phase = Phase::Closed;
++  m_captureTimer.stop();
++  m_showTimer.stop();
++  m_refreshTimer.stop();
++  m_focusTimer.stop();
++  m_animations.cancelAll();
++  m_progressAnim = m_scrollAnim = m_layoutAnim = 0;
++  if (m_surface != nullptr) {
++    m_surface->setClosedCallback(nullptr);
++    m_surface->setPrepareFrameCallback(nullptr);
++    m_surface->setFrameTickCallback(nullptr);
++    m_surface->setConfigureCallback(nullptr);
++    m_surface->setSceneRoot(nullptr);
++    if (m_surface->renderTarget().isReady()) {
++      m_renderContext->makeCurrent(m_surface->renderTarget());
++    }
++  }
++  m_scene.reset();
++  m_windows.clear();
++  if (m_capture != nullptr) {
++    m_capture->reset();
++    m_capture.reset();
++  }
++  m_wallpaper.reset();
++  m_surface.reset();
++  m_desks.clear();
++  m_selected.clear();
++  m_chosen.clear();
++  m_returnDesk.clear();
++  m_pressed.clear();
++  m_pressedDesk = -1;
++  m_pressedClose = m_pressedEmpty = false;
++  m_dragging = m_sliding = m_pointerInside = false;
++  m_shown = m_opaque = false;
++  m_sceneDirty = true;
++  m_progress = 0.0F;
++  m_cursor = 0;
++  m_output = nullptr;
++}
++
++void WorkspaceOverview::onOutputChange() {
++  if (m_phase == Phase::Closed) {
++    return;
++  }
++  const auto* output = m_wayland->findOutputByWl(m_output);
++  if (output == nullptr
++      || std::abs(static_cast<float>(output->effectiveLogicalWidth()) - m_monitor.w) > 2.0F
++      || std::abs(static_cast<float>(output->effectiveLogicalHeight()) - m_monitor.h) > 2.0F) {
++    abort();
++  }
++}
++
++void WorkspaceOverview::onToplevelChange() { scheduleRefresh(120); }
++void WorkspaceOverview::onWorkspaceChange() { scheduleRefresh(1); }
++
++void WorkspaceOverview::scheduleRefresh(int delayMs) {
++  if (m_phase == Phase::Closed || m_phase == Phase::Closing || (m_refreshTimer.active() && delayMs > 1)) {
++    return;
++  }
++  m_refreshTimer.start(std::chrono::milliseconds(delayMs), [this] { refresh(); });
++}
++
++// ── Compositor state ──────────────────────────────────────────────────────────
++
++bool WorkspaceOverview::readCompositor() {
++  auto& runtime = m_events->runtime();
++  const auto monitors = runtime.requestJson("j/monitors");
++  const auto workspaces = runtime.requestJson("j/workspaces");
++  const auto clients = runtime.requestJson("j/clients");
++  if (!monitors || !workspaces || !clients) {
++    return false;
++  }
++  try {
++    const nlohmann::json* monitor = nullptr;
++    for (const auto& candidate : *monitors) {
++      if (m_phase == Phase::Closed ? candidate.value("focused", false) : candidate.value("name", "") == m_connector) {
++        monitor = &candidate;
++      }
++    }
++    if (monitor == nullptr) {
++      return false;
++    }
++    m_connector = monitor->value("name", "");
++    if (m_output == nullptr) {
++      for (const auto& output : m_wayland->outputs()) {
++        if (output.connectorName == m_connector) {
++          m_output = output.output;
++          m_monitor = Rect{
++              .x = monitor->value("x", 0.0F),
++              .y = monitor->value("y", 0.0F),
++              .w = static_cast<float>(output.effectiveLogicalWidth()),
++              .h = static_cast<float>(output.effectiveLogicalHeight()),
++          };
++        }
++      }
++      if (m_output == nullptr) {
++        return false;
++      }
++      const auto reserved = monitor->value("reserved", std::vector<float>{});
++      for (std::size_t i = 0; i < 4; ++i) {
++        m_reserved[i] = i < reserved.size() ? reserved[i] : 0.0F;
++      }
++    }
++    const int active = monitor->at("activeWorkspace").value("id", 0);
++
++    std::vector<Desk> desks;
++    bool activeFullscreen = false;
++    for (const auto& workspace : *workspaces) {
++      const std::string name = workspace.value("name", "");
++      if (workspace.value("monitor", "") != m_connector || name.starts_with("special")) {
++        continue;
++      }
++      const int id = workspace.value("id", 0);
++      // Persistent empty workspaces stay in the strip: they are where a window can be dropped.
++      desks.push_back(Desk{.id = id, .name = name});
++      if (id == active) {
++        activeFullscreen = workspace.value("hasfullscreen", false);
++      }
++    }
++    // Named workspaces have negative ids (a gaming one, say) and go last.
++    std::ranges::sort(desks, [](const Desk& a, const Desk& b) {
++      return std::pair(a.id < 0, a.id < 0 ? -a.id : a.id) < std::pair(b.id < 0, b.id < 0 ? -b.id : b.id);
++    });
++    const auto current = std::ranges::find(desks, active, &Desk::id);
++    if (current == desks.end()) {
++      return false;
++    }
++    m_current = static_cast<int>(current - desks.begin());
++    if (m_phase == Phase::Closed) {
++      m_coverBars = activeFullscreen;
++    }
++    m_desks = std::move(desks);
++
++    const float originX = m_monitor.x + (m_coverBars ? 0.0F : m_reserved[0]);
++    const float originY = m_monitor.y + (m_coverBars ? 0.0F : m_reserved[1]);
++    for (auto& [address, window] : m_windows) {
++      window->seen = false;
++    }
++    for (const auto& client : *clients) {
++      if (!client.value("mapped", false) || client.value("hidden", false)) {
++        continue;
++      }
++      const int workspace = client.at("workspace").value("id", 0);
++      const auto desk = std::ranges::find(m_desks, workspace, &Desk::id);
++      if (desk == m_desks.end()) {
++        continue;
++      }
++      const std::string address = client.value("address", "");
++      const auto at = client.value("at", std::vector<float>{0.0F, 0.0F});
++      const auto size = client.value("size", std::vector<float>{0.0F, 0.0F});
++      if (address.empty() || at.size() < 2 || size.size() < 2 || size[0] < 1.0F || size[1] < 1.0F) {
++        continue;
++      }
++      auto& slot = m_windows[address];
++      if (slot == nullptr) {
++        slot = std::make_unique<Window>();
++        slot->address = address;
++        auto* handle = m_platform->extHandleForCompositorWindowId(address);
++        if (handle != nullptr && m_capture->available()) {
++          slot->stream = std::make_unique<ToplevelLiveCapture::Stream>(*m_capture, handle, [this] { redraw(); });
++        }
++      }
++      slot->seen = true;
++      slot->title = client.value("title", "");
++      slot->appId = client.value("class", "");
++      slot->floating = client.value("floating", false);
++      slot->focusOrder = client.value("focusHistoryID", 0);
++      slot->desk = static_cast<int>(desk - m_desks.begin());
++      slot->real = Rect{.x = at[0] - originX, .y = at[1] - originY, .w = size[0], .h = size[1]};
++    }
++  } catch (const nlohmann::json::exception& e) {
++    kLog.warn("unexpected answer from Hyprland: {}", e.what());
++    return false;
++  }
++  if (std::ranges::any_of(m_windows, [](const auto& item) { return !item.second->seen; })) {
++    if (m_surface != nullptr && m_surface->renderTarget().isReady()) {
++      m_renderContext->makeCurrent(m_surface->renderTarget());
++      // The scene holds the textures of the windows that go away.
++      m_surface->setSceneRoot(nullptr);
++      m_scene.reset();
++    }
++    std::erase_if(m_windows, [](const auto& item) { return !item.second->seen; });
++  }
++  if (!m_windows.contains(m_selected)) {
++    m_selected.clear();
++  }
++  if (m_selected.empty() || m_windows.at(m_selected)->desk != m_current) {
++    m_selected.clear();
++    int best = 0;
++    for (const auto& [address, window] : m_windows) {
++      if (window->desk == m_current && (m_selected.empty() || window->focusOrder < best)) {
++        m_selected = address;
++        best = window->focusOrder;
++      }
++    }
++  }
++  return true;
++}
++
++void WorkspaceOverview::refresh() {
++  if (m_phase == Phase::Closed || m_phase == Phase::Closing) {
++    return;
++  }
++  if (!readCompositor()) {
++    abort();
++    return;
++  }
++  if (m_dragging && !m_windows.contains(m_pressed)) {
++    m_dragging = false;
++    m_pressed.clear();
++  }
++  m_sceneDirty = true;
++  if (m_width > 0.0F) {
++    layoutDesks(true);
++  }
++  if (!m_sliding) {
++    slideTo(m_current);
++  }
++  redraw();
++}
++
++void WorkspaceOverview::dispatch(const std::string& lua) {
++  const auto answer = m_events->runtime().request("dispatch " + lua);
++  if (!answer.has_value() || !answer->starts_with("ok")) {
++    kLog.warn("Hyprland did not take: {} ({})", lua, answer.value_or("no answer"));
++  }
++}
++
++std::string WorkspaceOverview::target(const Desk& desk) {
++  return desk.id > 0 ? std::to_string(desk.id) : "name:" + desk.name;
++}
++
++void WorkspaceOverview::slideTo(int index) {
++  if (m_scrollAnim != 0 && m_scrollTarget == index) {
++    return;
++  }
++  m_scrollTarget = index;
++  m_animations.cancel(m_scrollAnim);
++  m_scrollAnim = 0;
++  const auto target = static_cast<float>(index);
++  if (!m_shown || std::abs(m_scroll - target) < 0.001F) {
++    m_scroll = target;
++    redraw();
++    return;
++  }
++  m_scrollAnim = m_animations.animate(
++      m_scroll, target, kSlideMs, Easing::EaseOutCubic,
++      [this](float value) {
++        m_scroll = value;
++        redraw();
++      },
++      [this] { m_scrollAnim = 0; }
++  );
++  redraw();
++}
++
++void WorkspaceOverview::switchWorkspace(int index) {
++  index = std::clamp(index, 0, static_cast<int>(m_desks.size()) - 1);
++  if (index != m_current) {
++    const Desk& desk = m_desks[static_cast<std::size_t>(index)];
++    dispatch(std::format("hl.dsp.focus({{ workspace = \"{}\" }})", target(desk)));
++    m_current = index;
++    m_selected.clear();
++  }
++  slideTo(index);
++}
++
++void WorkspaceOverview::activate(const std::string& address) {
++  const auto it = m_windows.find(address);
++  if (it == m_windows.end()) {
++    return;
++  }
++  m_chosen = address;
++  beginClosing();
++  focusLater(address);
++}
++
++void WorkspaceOverview::focusLater(const std::string& address) {
++  m_chosen = address;
++  const auto session = m_session;
++  // The compositor must first see that the overview has released the keyboard: that goes through another socket.
++  m_focusTimer.start(std::chrono::milliseconds(25), [this, session, address] {
++    if (m_session == session) {
++      dispatch(std::format("hl.dsp.focus({{ window = \"address:{}\" }})", address));
++      dispatch(std::format("hl.dsp.window.alter_zorder({{ mode = \"top\", window = \"address:{}\" }})", address));
++    }
++  });
++}
++
++void WorkspaceOverview::moveWindow(const std::string& address, int deskIndex) {
++  const Desk& desk = m_desks[static_cast<std::size_t>(deskIndex)];
++  dispatch(
++      std::format(
++          "hl.dsp.window.move({{ workspace = \"{}\", window = \"address:{}\", follow = false }})", target(desk), address
++      )
++  );
++  scheduleRefresh(1);
++}
++
++void WorkspaceOverview::closeWindow(const std::string& address) {
++  dispatch(std::format("hl.dsp.window.close({{ window = \"address:{}\" }})", address));
++  scheduleRefresh(120);
++}
++
++// ── Surface ───────────────────────────────────────────────────────────────────
++
++bool WorkspaceOverview::createSurface() {
++  const float width = m_monitor.w - (m_coverBars ? 0.0F : m_reserved[0] + m_reserved[2]);
++  const float height = m_monitor.h - (m_coverBars ? 0.0F : m_reserved[1] + m_reserved[3]);
++  m_surface = std::make_unique<OverviewSurface>(
++      *m_wayland,
++      LayerSurfaceConfig{
++          .nameSpace = "noctalia-overview",
++          .layer = LayerShellLayer::Overlay,
++          .anchor = LayerShellAnchor::Top | LayerShellAnchor::Bottom | LayerShellAnchor::Left | LayerShellAnchor::Right,
++          .exclusiveZone = m_coverBars ? -1 : 0,
++          .keyboard = LayerShellKeyboard::Exclusive,
++          .defaultWidth = static_cast<std::uint32_t>(std::max(1.0F, width)),
++          .defaultHeight = static_cast<std::uint32_t>(std::max(1.0F, height)),
++      }
++  );
++  m_surface->setRenderContext(m_renderContext);
++  m_surface->setAnimationManager(&m_animations);
++  m_surface->setConfigureCallback([this](std::uint32_t, std::uint32_t) {
++    if (m_surface != nullptr) {
++      m_surface->requestLayout();
++    }
++  });
++  m_surface->setPrepareFrameCallback([this](bool, bool) { prepareFrame(); });
++  m_surface->setFrameTickCallback([this](float) { pumpCaptures(); });
++  m_surface->setClosedCallback([this] {
++    const auto session = m_session;
++    DeferredCall::callLater([this, session] {
++      if (m_session == session) {
++        abort();
++      }
++    });
++  });
++  m_surface->holdFirstFrameUntil([this] {
++    if (m_scene == nullptr || (!visiblePreviewsReady() && m_showTimer.active())) {
++      return false;
++    }
++    m_showTimer.stop();
++    m_shown = true;
++    if (m_phase == Phase::Opening) {
++      const auto session = m_session;
++      DeferredCall::callLater([this, session] {
++        if (m_session == session && m_phase == Phase::Opening) {
++          settle(1.0F);
++        }
++      });
++    }
++    return true;
++  });
++  if (!m_surface->initialize(m_output)) {
++    kLog.warn("no layer surface");
++    return false;
++  }
++  return true;
++}
++
++void WorkspaceOverview::redraw() {
++  if (m_surface != nullptr) {
++    m_surface->requestLayout(); // everything is placed in prepareFrame()
++    m_surface->requestRedraw();
++  }
++}
++
++void WorkspaceOverview::loadWallpaper() {
++  if (m_config == nullptr || m_textureCache == nullptr || !m_config->config().wallpaper.enabled) {
++    return;
++  }
++  const auto* output = m_wayland->findOutputByWl(m_output);
++  const std::string path = m_config->getWallpaperPath(m_connector);
++  if (output == nullptr || path.empty()) {
++    return;
++  }
++  // Same key as the desktop wallpaper, so this is the texture that is already in memory.
++  m_wallpaper = m_textureCache->acquire(
++      SharedTextureRequest{
++          .path = path,
++          .coverage =
++              wallpaperTextureCoverage(m_wayland->outputs(), output->name, m_config->config().wallpaper.fillMode)
++      },
++      &m_renderContext->backend(), [this] {
++        applyWallpaper();
++        redraw();
++      }
++  );
++}
++
++void WorkspaceOverview::applyWallpaper() {
++  if (m_scene == nullptr) {
++    return;
++  }
++  const TextureHandle texture = m_wallpaper.texture();
++  Renderer& renderer = m_surface->renderTarget().renderer();
++  const auto mode = m_config->config().wallpaper.fillMode;
++  const auto apply = [&](Image* node) {
++    if (node == nullptr) {
++      return;
++    }
++    node->setVisible(texture.valid());
++    if (texture.valid()) {
++      node->setFit(
++          mode == WallpaperFillMode::Stretch   ? ImageFit::Stretch
++              : mode == WallpaperFillMode::Fit ? ImageFit::Contain
++                                               : ImageFit::Cover
++      );
++      node->setExternalTexture(renderer, texture);
++    }
++  };
++  apply(m_scene->wallpaper);
++  for (auto& desk : m_desks) {
++    apply(desk.wallpaper);
++  }
++}
++
++void WorkspaceOverview::prepareFrame() {
++  if (m_phase == Phase::Closed || m_surface == nullptr) {
++    return;
++  }
++  const auto width = static_cast<float>(m_surface->width());
++  const auto height = static_cast<float>(m_surface->height());
++  if (width <= 0.0F || height <= 0.0F) {
++    return;
++  }
++  m_renderContext->makeCurrent(m_surface->renderTarget());
++  if (width != m_width || height != m_height) {
++    m_width = width;
++    m_height = height;
++    m_sceneDirty = true;
++  }
++  if (m_sceneDirty || m_scene == nullptr) {
++    m_sceneDirty = false;
++    layoutDesks(m_shown);
++    buildScene();
++  }
++  uploadTextures();
++  place();
++}
++
++// ── Scene ─────────────────────────────────────────────────────────────────────
++
++WorkspaceOverview::Rect WorkspaceOverview::deskRect(std::size_t index) const {
++  const float count = static_cast<float>(m_desks.size());
++  const float aspect = m_monitor.w / std::max(1.0F, m_monitor.h);
++  float h = std::clamp(m_height * 0.13F, 84.0F, 160.0F);
++  const float gap = 16.0F;
++  float w = h * aspect;
++  const float room = m_width - 2.0F * kSide - gap * (count - 1.0F);
++  if (w * count > room) {
++    w = std::max(24.0F, room / count);
++    h = w / aspect;
++  }
++  const float total = w * count + gap * (count - 1.0F);
++  return Rect{
++      .x = std::round((m_width - total) * 0.5F + static_cast<float>(index) * (w + gap)),
++      .y = kStripTop,
++      .w = std::round(w),
++      .h = std::round(h),
++  };
++}
++
++// Rows with a common height; the number of rows that gives the largest previews wins. A preview is never larger than
++// its window.
++void WorkspaceOverview::layoutDesks(bool animate) {
++  if (m_desks.empty() || m_width <= 0.0F) {
++    return;
++  }
++  const Rect tile = deskRect(0);
++  const float top = tile.y + tile.h + kDeskLabel + 20.0F;
++  const float availW = std::max(100.0F, m_width - 2.0F * kSide);
++  const float availH = std::max(100.0F, m_height - top - 20.0F);
++  bool moved = false;
++  for (int desk = 0; desk < static_cast<int>(m_desks.size()); ++desk) {
++    std::vector<Window*> windows;
++    for (auto& [address, window] : m_windows) {
++      if (window->desk == desk) {
++        windows.push_back(window.get());
++      }
++    }
++    if (windows.empty()) {
++      continue;
++    }
++    // Rows from top to bottom, then left to right: previews keep the order of the windows on the screen.
++    std::ranges::sort(windows, [](const Window* a, const Window* b) {
++      return std::pair(a->real.y + a->real.h * 0.5F, a->real.x) < std::pair(b->real.y + b->real.h * 0.5F, b->real.x);
++    });
++    const std::size_t count = windows.size();
++    std::vector<std::vector<Window*>> best;
++    std::vector<float> bestHeights;
++    float bestArea = -1.0F;
++    for (std::size_t rows = 1; rows <= count; ++rows) {
++      std::vector<std::vector<Window*>> split(rows);
++      std::vector<float> heights(rows, 0.0F);
++      const float room = availH / static_cast<float>(rows) - kCaption - kGap;
++      if (room < 40.0F && rows > 1) {
++        break;
++      }
++      float area = 0.0F;
++      for (std::size_t row = 0; row < rows; ++row) {
++        const std::size_t begin = row * count / rows;
++        const std::size_t end = (row + 1) * count / rows;
++        split[row].assign(
++            windows.begin() + static_cast<std::ptrdiff_t>(begin), windows.begin() + static_cast<std::ptrdiff_t>(end)
++        );
++        std::ranges::sort(split[row], [](const Window* a, const Window* b) { return a->real.x < b->real.x; });
++        const float usable = availW - kGap * static_cast<float>(split[row].size() - 1);
++        float low = 0.0F;
++        float high = std::max(40.0F, room);
++        const auto rowWidth = [&](float h) {
++          float sum = 0.0F;
++          for (const Window* w : split[row]) {
++            sum += w->real.w / w->real.h * std::min(h, w->real.h);
++          }
++          return sum;
++        };
++        if (rowWidth(high) > usable) {
++          for (int step = 0; step < 24; ++step) {
++            const float middle = (low + high) * 0.5F;
++            (rowWidth(middle) > usable ? high : low) = middle;
++          }
++          high = low;
++        }
++        heights[row] = high;
++        for (const Window* w : split[row]) {
++          const float h = std::min(high, w->real.h);
++          area += h * h * w->real.w / w->real.h;
++        }
++      }
++      if (area > bestArea) {
++        bestArea = area;
++        best = std::move(split);
++        bestHeights = std::move(heights);
++      }
++    }
++    float total = 0.0F;
++    for (const float h : bestHeights) {
++      total += h + kCaption + kGap;
++    }
++    float y = top + std::max(0.0F, (availH - total + kGap) * 0.5F);
++    for (std::size_t row = 0; row < best.size(); ++row) {
++      float widthSum = kGap * static_cast<float>(best[row].size() - 1);
++      for (const Window* w : best[row]) {
++        widthSum += w->real.w / w->real.h * std::min(bestHeights[row], w->real.h);
++      }
++      float x = (m_width - widthSum) * 0.5F;
++      for (Window* w : best[row]) {
++        const float h = std::min(bestHeights[row], w->real.h);
++        const float width = h * w->real.w / w->real.h;
++        const Rect cell{
++            .x = std::round(x),
++            .y = std::round(y + (bestHeights[row] - h) * 0.5F),
++            .w = std::round(width),
++            .h = std::round(h),
++        };
++        const bool changed = std::abs(cell.x - w->cell.x)
++                + std::abs(cell.y - w->cell.y)
++                + std::abs(cell.w - w->cell.w)
++                + std::abs(cell.h - w->cell.h)
++            > 0.5F;
++        if (changed) {
++          const Rect shown = shownRect(*w);
++          w->from = shown;
++          w->cell = cell;
++          w->t = animate && w->placed ? 0.0F : 1.0F;
++          moved |= w->t < 1.0F;
++          w->placed = true;
++        }
++        x += width + kGap;
++      }
++      y += bestHeights[row] + kCaption + kGap;
++    }
++  }
++  const float scale = m_surface != nullptr ? m_surface->effectiveBufferScale() : 1.0F;
++  for (auto& [address, window] : m_windows) {
++    if (window->stream != nullptr) {
++      window->stream->setTarget(
++          static_cast<int>(std::lround(window->cell.w * scale)), static_cast<int>(std::lround(window->cell.h * scale))
++      );
++    }
++  }
++  if (moved) {
++    m_animations.cancel(m_layoutAnim);
++    m_layoutAnim = m_animations.animate(
++        0.0F, 1.0F, kRelayoutMs, Easing::EaseOutCubic,
++        [this](float value) {
++          for (auto& [address, window] : m_windows) {
++            window->t = std::max(window->t, value);
++          }
++          redraw();
++        },
++        [this] { m_layoutAnim = 0; }
++    );
++  }
++}
++
++// Inside the page of its workspace, before the page's own shift.
++WorkspaceOverview::Rect WorkspaceOverview::shownRect(const Window& window) const {
++  if (m_dragging && window.address == m_pressed) {
++    const float grabX = (m_pressX - window.cell.x) / std::max(1.0F, window.cell.w);
++    const float grabY = (m_pressY - window.cell.y) / std::max(1.0F, window.cell.h);
++    // Shrinks over the first part of the drag, so it does not jump.
++    const float way = std::clamp(std::hypot(m_px - m_pressX, m_py - m_pressY) / 140.0F, 0.0F, 1.0F);
++    const float w = window.cell.w * mix(1.0F, kDragScale, way);
++    const float h = window.cell.h * mix(1.0F, kDragScale, way);
++    return Rect{.x = m_px - w * grabX, .y = m_py - h * grabY, .w = w, .h = h};
++  }
++  const Rect grid{
++      .x = mix(window.from.x, window.cell.x, window.t),
++      .y = mix(window.from.y, window.cell.y, window.t),
++      .w = mix(window.from.w, window.cell.w, window.t),
++      .h = mix(window.from.h, window.cell.h, window.t),
++  };
++  return Rect{
++      .x = mix(window.real.x, grid.x, m_progress),
++      .y = mix(window.real.y, grid.y, m_progress),
++      .w = mix(window.real.w, grid.w, m_progress),
++      .h = mix(window.real.h, grid.h, m_progress),
++  };
++}
++
++bool WorkspaceOverview::pageVisible(std::size_t index) const {
++  return std::abs(static_cast<float>(index) - m_scroll) < 0.999F;
++}
++
++void WorkspaceOverview::buildScene() {
++  UiPhaseScope layoutPhase(UiPhase::Layout);
++  Renderer& renderer = m_surface->renderTarget().renderer();
++  m_surface->setSceneRoot(nullptr);
++  m_scene = std::make_unique<Scene>();
++  m_scene->root = ui::node({});
++  m_scene->root->setAnimationManager(&m_animations);
++  m_scene->root->setSize(m_width, m_height);
++
++  auto content = ui::node({.out = &m_scene->content, .participatesInLayout = false});
++  content->setSize(m_width, m_height);
++  content->addChild(
++      ui::box({
++          .out = &m_scene->fallback,
++          .fill = colorSpecFromRole(ColorRole::Surface),
++          .width = m_width,
++          .height = m_height,
++          .participatesInLayout = false,
++      })
++  );
++  const float originX = m_coverBars ? 0.0F : m_reserved[0];
++  const float originY = m_coverBars ? 0.0F : m_reserved[1];
++  m_scene->wallpaper = addImage(*content, m_monitor.w, m_monitor.h);
++  m_scene->wallpaper->setPosition(-originX, -originY);
++  content->addChild(
++      ui::box({
++          .out = &m_scene->scrim,
++          .fill = colorSpecFromRole(ColorRole::Scrim),
++          .width = m_width,
++          .height = m_height,
++          .opacity = 0.0F,
++          .participatesInLayout = false,
++      })
++  );
++
++  std::vector<Window*> order;
++  order.reserve(m_windows.size());
++  for (auto& [address, window] : m_windows) {
++    order.push_back(window.get());
++  }
++  // As they lie on the screen: tiled below floating, the recently used ones on top.
++  std::ranges::sort(order, [](const Window* a, const Window* b) {
++    return std::pair(a->floating, -a->focusOrder) < std::pair(b->floating, -b->focusOrder);
++  });
++
++  // Strip of workspaces
++  auto strip = ui::node({.out = &m_scene->strip, .participatesInLayout = false});
++  strip->setSize(m_width, kStripTop);
++  for (std::size_t i = 0; i < m_desks.size(); ++i) {
++    Desk& desk = m_desks[i];
++    const Rect rect = deskRect(i);
++    auto tile = ui::node({.out = &desk.tile, .participatesInLayout = false});
++    tile->setPosition(rect.x, rect.y);
++    tile->setSize(rect.w, rect.h);
++    auto screen = ui::node({.participatesInLayout = false});
++    screen->setSize(rect.w, rect.h);
++    screen->setClipChildren(true);
++    screen->addChild(
++        ui::box({
++            .fill = colorSpecFromRole(ColorRole::Surface),
++            .width = rect.w,
++            .height = rect.h,
++            .participatesInLayout = false,
++        })
++    );
++    desk.wallpaper = addImage(*screen, rect.w, rect.h);
++    const float k = rect.w / m_monitor.w;
++    for (Window* window : order) {
++      if (window->desk != static_cast<int>(i)) {
++        continue;
++      }
++      const Rect mini{
++          .x = (window->real.x + originX) * k,
++          .y = (window->real.y + originY) * k,
++          .w = window->real.w * k,
++          .h = window->real.h * k,
++      };
++      auto plate = ui::box({
++          .out = &window->mini,
++          .fill = colorSpecFromRole(ColorRole::SurfaceContainerHigh),
++          .radius = 3.0F,
++          .width = mini.w,
++          .height = mini.h,
++          .participatesInLayout = false,
++      });
++      plate->setPosition(mini.x, mini.y);
++      screen->addChild(std::move(plate));
++      window->miniImage = addImage(*screen, mini.w, mini.h);
++      window->miniImage->setPosition(mini.x, mini.y);
++      window->miniImage->setRadius(3.0F);
++    }
++    tile->addChild(std::move(screen));
++    auto border = ui::box({
++        .out = &desk.border,
++        .width = rect.w + 6.0F,
++        .height = rect.h + 6.0F,
++        .participatesInLayout = false,
++    });
++    border->setPosition(-3.0F, -3.0F);
++    border->setRadius(6.0F);
++    tile->addChild(std::move(border));
++    auto label = ui::label({
++        .out = &desk.label,
++        // Every monitor has its own set, counted from one as in the bar; only named workspaces show a name.
++        .text = desk.id > 0 ? std::to_string(i + 1) : desk.name,
++        .fontSize = Style::fontSizeCaption,
++        .fontWeight = FontWeight::Medium,
++        .color = colorSpecFromRole(ColorRole::OnSurface),
++        .maxWidth = rect.w,
++        .maxLines = 1,
++        .ellipsize = TextEllipsize::End,
++        .participatesInLayout = false,
++    });
++    Label* labelNode = label.get();
++    tile->addChild(std::move(label));
++    labelNode->layout(renderer);
++    labelNode->setPosition(std::round((rect.w - labelNode->width()) * 0.5F), rect.h + 5.0F);
++    strip->addChild(std::move(tile));
++  }
++  content->addChild(std::move(strip));
++
++  // One page a workspace, side by side
++  for (std::size_t i = 0; i < m_desks.size(); ++i) {
++    auto page = ui::node({.out = &m_desks[i].page, .participatesInLayout = false});
++    page->setSize(m_width, m_height);
++    for (Window* window : order) {
++      if (window->desk != static_cast<int>(i)) {
++        continue;
++      }
++      window->bound = {};
++      auto root = ui::node({.out = &window->root, .participatesInLayout = false});
++      root->addChild(ui::box({.out = &window->frame, .participatesInLayout = false}));
++      root->addChild(
++          ui::box({
++              .out = &window->back,
++              .fill = colorSpecFromRole(ColorRole::SurfaceContainerHigh),
++              .participatesInLayout = false,
++          })
++      );
++      window->image = addImage(*root, 1.0F, 1.0F);
++
++      auto caption = ui::node({.out = &window->caption, .participatesInLayout = false});
++      caption->addChild(
++          ui::box({
++              .out = &window->captionBack,
++              .fill = scaleAlpha(colorSpecFromRole(ColorRole::Surface), 0.85F),
++              .participatesInLayout = false,
++          })
++      );
++      constexpr float kIcon = 18.0F;
++      constexpr float kPad = 10.0F;
++      std::string iconPath;
++      if (const auto entry = app_identity::findDesktopEntry(window->appId, desktopEntries()); entry.has_value()) {
++        iconPath = m_iconResolver.resolve(entry->icon, 32);
++      }
++      if (iconPath.empty()) {
++        iconPath = m_iconResolver.resolve(window->appId, 32);
++      }
++      if (iconPath.empty()) {
++        iconPath = m_iconResolver.resolve("application-x-executable", 32);
++      }
++      window->icon = addImage(*caption, kIcon, kIcon);
++      window->icon->setPosition(kPad, (kCaption - 6.0F - kIcon) * 0.5F);
++      if (!iconPath.empty()) {
++        window->icon->setSourceFile(renderer, iconPath, ImageSourceOptions{.targetSize = static_cast<int>(kIcon)});
++      }
++      const float labelX = kPad + kIcon + 8.0F;
++      caption->addChild(
++          ui::label({
++              .out = &window->label,
++              .text = window->title.empty() ? window->appId : window->title,
++              .fontSize = Style::fontSizeCaption,
++              .color = colorSpecFromRole(ColorRole::OnSurface),
++              .maxWidth = std::max(40.0F, window->cell.w - labelX - kPad),
++              .maxLines = 1,
++              .ellipsize = TextEllipsize::End,
++              .participatesInLayout = false,
++          })
++      );
++      window->label->layout(renderer);
++      window->label->setPosition(labelX, std::round((kCaption - 6.0F - window->label->height()) * 0.5F));
++      window->captionWidth = labelX + window->label->width() + kPad;
++      window->captionBack->setSize(window->captionWidth, kCaption - 6.0F);
++      window->captionBack->setRadius((kCaption - 6.0F) * 0.5F);
++      caption->setSize(window->captionWidth, kCaption - 6.0F);
++      root->addChild(std::move(caption));
++
++      auto closeButton = ui::node({.out = &window->close, .visible = false, .participatesInLayout = false});
++      closeButton->setSize(kCloseSize, kCloseSize);
++      closeButton->addChild(
++          ui::box({
++              .fill = colorSpecFromRole(ColorRole::Surface),
++              .radius = kCloseSize * 0.5F,
++              .width = kCloseSize,
++              .height = kCloseSize,
++              .participatesInLayout = false,
++          })
++      );
++      Glyph* glyph = nullptr;
++      closeButton->addChild(
++          ui::glyph({
++              .out = &glyph,
++              .glyph = "close",
++              .glyphSize = 16.0F,
++              .color = colorSpecFromRole(ColorRole::OnSurface),
++              .participatesInLayout = false,
++          })
++      );
++      glyph->layout(renderer);
++      glyph->setPosition((kCloseSize - glyph->width()) * 0.5F, (kCloseSize - glyph->height()) * 0.5F);
++      root->addChild(std::move(closeButton));
++      page->addChild(std::move(root));
++    }
++    content->addChild(std::move(page));
++  }
++
++  content->addChild(
++      ui::label({
++          .out = &m_scene->empty,
++          .text = "No windows on this workspace",
++          .fontSize = Style::fontSizeTitle,
++          .color = colorSpecFromRole(ColorRole::OnSurface),
++          .visible = false,
++          .participatesInLayout = false,
++      })
++  );
++  m_scene->empty->layout(renderer);
++  m_scene->empty->setPosition(std::round((m_width - m_scene->empty->width()) * 0.5F), std::round(m_height * 0.55F));
++
++  m_scene->root->addChild(std::move(content));
++  applyWallpaper();
++  m_scene->root->layout(renderer);
++  m_surface->setSceneRoot(m_scene->root.get());
++}
++
++void WorkspaceOverview::uploadTextures() {
++  Renderer& renderer = m_surface->renderTarget().renderer();
++  for (auto& [address, window] : m_windows) {
++    if (window->stream == nullptr || window->image == nullptr) {
++      continue;
++    }
++    window->stream->upload();
++    const TextureHandle texture = window->stream->texture();
++    if (texture.valid() && (texture.id != window->bound.id || texture.generation != window->bound.generation)) {
++      window->bound = texture;
++      window->image->setExternalTexture(renderer, texture);
++      window->miniImage->setExternalTexture(renderer, texture);
++    }
++  }
++}
++
++void WorkspaceOverview::place() {
++  if (m_scene == nullptr) {
++    return;
++  }
++  const float p = m_progress;
++  const float fade = std::clamp(p / kFadePart, 0.0F, 1.0F);
++  m_scene->content->setOpacity(fade);
++  m_scene->scrim->setOpacity(kScrim * p);
++  const bool opaque = fade >= 1.0F;
++  if (opaque != m_opaque) {
++    m_opaque = opaque;
++    m_surface->setOpaque(opaque);
++  }
++  const float detail = std::clamp((p - 0.6F) / 0.4F, 0.0F, 1.0F);
++  const Rect tile = deskRect(0);
++  m_scene->strip->setPosition(0.0F, -(1.0F - p) * (tile.y + tile.h + kDeskLabel + 10.0F));
++  const int dropDesk = m_dragging ? deskAt(m_px, m_py) : -1;
++  bool anyOnCurrent = false;
++  for (std::size_t i = 0; i < m_desks.size(); ++i) {
++    Desk& desk = m_desks[i];
++    const bool target = static_cast<int>(i) == dropDesk;
++    const bool current = static_cast<int>(i) == m_current;
++    const bool hovered = !m_dragging && m_pointerInside && deskRect(i).contains(m_px, m_py);
++    desk.border->setBorder(
++        target || current ? colorSpecFromRole(ColorRole::Primary)
++                          : scaleAlpha(colorSpecFromRole(ColorRole::OnSurface), hovered ? 0.6F : 0.2F),
++        target || current ? 3.0F : 1.5F
++    );
++    desk.tile->setScale(target ? 1.06F : 1.0F);
++    desk.page->setVisible(pageVisible(i));
++    desk.page->setPosition(std::round((static_cast<float>(i) - m_scroll) * m_width), 0.0F);
++  }
++  for (auto& [address, window] : m_windows) {
++    if (window->root == nullptr) {
++      continue;
++    }
++    anyOnCurrent |= window->desk == m_current;
++    if (!pageVisible(static_cast<std::size_t>(window->desk))) {
++      continue;
++    }
++    const bool dragged = m_dragging && address == m_pressed;
++    const Rect rect = shownRect(*window);
++    window->root->setPosition(rect.x, rect.y);
++    window->root->setSize(rect.w, rect.h);
++    window->root->setZIndex(dragged || address == m_chosen ? 1 : 0);
++    window->root->setOpacity(dragged ? 0.9F : 1.0F);
++    const float radius = mix(20.0F, 12.0F, p);
++    window->back->setSize(rect.w, rect.h);
++    window->back->setRadius(radius);
++    window->back->setVisible(!window->bound.valid());
++    window->image->setSize(rect.w, rect.h);
++    window->image->setRadius(radius);
++    const bool selected = address == m_selected && !m_dragging && m_phase != Phase::Closing;
++    window->frame->setVisible(selected || dragged);
++    window->frame->setPosition(-4.0F, -4.0F);
++    window->frame->setSize(rect.w + 8.0F, rect.h + 8.0F);
++    window->frame->setRadius(radius + 4.0F);
++    window->frame->setBorder(colorSpecFromRole(ColorRole::Primary), 3.0F);
++    window->frame->setOpacity(detail);
++    window->caption->setVisible(!dragged && detail > 0.0F);
++    window->caption->setOpacity(detail);
++    window->caption->setPosition(std::round((rect.w - window->captionWidth) * 0.5F), rect.h + 8.0F);
++    window->close->setVisible(selected && m_pointerInside && m_phase == Phase::Open);
++    window->close->setPosition(rect.w - kCloseSize - 8.0F, 8.0F);
++  }
++  m_scene->empty->setVisible(!anyOnCurrent && detail > 0.0F);
++  m_scene->empty->setOpacity(detail);
++}
++
++// ── Live previews ─────────────────────────────────────────────────────────────
++
++bool WorkspaceOverview::visiblePreviewsReady() const {
++  return std::ranges::all_of(m_windows, [this](const auto& item) {
++    const Window& window = *item.second;
++    return window.desk != m_current
++        || window.stream == nullptr
++        || window.stream->failed()
++        || window.stream->texture().valid();
++  });
++}
++
++// Runs after a frame of ours is on the screen. A copy asked for now is made with the next frame the compositor draws
++// for some other reason: when nothing changes, there is no such frame, and the overview sleeps.
++void WorkspaceOverview::pumpCaptures() {
++  if (m_phase == Phase::Closed || m_phase == Phase::Closing || !m_shown) {
++    return;
++  }
++  const double now = nowMs();
++  double wait = 0.0;
++  bool strayAsked = false;
++  for (auto& [address, window] : m_windows) {
++    if (window->stream == nullptr || window->stream->failed() || window->stream->dirty()) {
++      continue;
++    }
++    if (!pageVisible(static_cast<std::size_t>(window->desk))) {
++      // Other workspaces need one picture each, one at a time.
++      if (!strayAsked && !window->stream->texture().valid() && m_phase == Phase::Open) {
++        strayAsked = true;
++        window->stream->request();
++      }
++      continue;
++    }
++    const double left = window->stream->lastRequestMs() + kCaptureIntervalMs - now;
++    if (left <= 1.0) {
++      window->stream->request();
++    } else {
++      wait = std::max(wait, left);
++    }
++  }
++  if (wait > 0.0) {
++    m_captureTimer.start(std::chrono::milliseconds(static_cast<int>(std::ceil(wait))), [this] { pumpCaptures(); });
++  }
++}
++
++// ── Input ─────────────────────────────────────────────────────────────────────
++
++WorkspaceOverview::Window* WorkspaceOverview::windowAt(float x, float y) {
++  Window* found = nullptr;
++  for (auto& [address, window] : m_windows) {
++    if (window->desk == m_current
++        && shownRect(*window).contains(x, y)
++        && (found == nullptr || window->focusOrder < found->focusOrder)) {
++      found = window.get();
++    }
++  }
++  return found;
++}
++
++int WorkspaceOverview::deskAt(float x, float y) const {
++  for (std::size_t i = 0; i < m_desks.size(); ++i) {
++    Rect rect = deskRect(i);
++    rect.x -= 8.0F;
++    rect.w += 16.0F;
++    rect.y -= kStripTop;
++    rect.h += kStripTop + kDeskLabel;
++    if (rect.contains(x, y)) {
++      return static_cast<int>(i);
++    }
++  }
++  return -1;
++}
++
++void WorkspaceOverview::select(const std::string& address) {
++  if (m_selected != address) {
++    m_selected = address;
++    redraw();
++  }
++}
++
++void WorkspaceOverview::moveSelection(int dx, int dy) {
++  const auto it = m_windows.find(m_selected);
++  if (it == m_windows.end() || it->second->desk != m_current) {
++    for (const auto& [address, window] : m_windows) {
++      if (window->desk == m_current) {
++        select(address);
++        return;
++      }
++    }
++    return;
++  }
++  const Rect& from = it->second->cell;
++  const float cx = from.x + from.w * 0.5F;
++  const float cy = from.y + from.h * 0.5F;
++  const Window* best = nullptr;
++  float bestScore = 0.0F;
++  for (const auto& [address, window] : m_windows) {
++    if (window->desk != m_current || window.get() == it->second.get()) {
++      continue;
++    }
++    const float x = window->cell.x + window->cell.w * 0.5F - cx;
++    const float y = window->cell.y + window->cell.h * 0.5F - cy;
++    const float along = x * static_cast<float>(dx) + y * static_cast<float>(dy);
++    const float across = std::abs(dx != 0 ? y : x);
++    if (along < 8.0F) {
++      continue;
++    }
++    const float score = along + across * 2.5F;
++    if (best == nullptr || score < bestScore) {
++      best = window.get();
++      bestScore = score;
++    }
++  }
++  if (best != nullptr) {
++    select(best->address);
++  }
++}
++
++void WorkspaceOverview::endDrag(bool drop) {
++  const std::string address = m_pressed;
++  const bool dragged = m_dragging;
++  if (dragged) {
++    const auto it = m_windows.find(address);
++    const int desk = drop ? deskAt(m_px, m_py) : -1;
++    if (it != m_windows.end()) {
++      Window& window = *it->second;
++      window.from = shownRect(window);
++      window.t = 0.0F;
++      m_animations.cancel(m_layoutAnim);
++      m_layoutAnim = m_animations.animate(
++          0.0F, 1.0F, kRelayoutMs, Easing::EaseOutCubic,
++          [this](float value) {
++            for (auto& [key, item] : m_windows) {
++              item->t = std::max(item->t, value);
++            }
++            redraw();
++          },
++          [this] { m_layoutAnim = 0; }
++      );
++      m_dragging = false;
++      if (desk >= 0 && desk != window.desk) {
++        window.t = 1.0F;
++        window.from = window.cell;
++        window.placed = false;
++        moveWindow(address, desk);
++      }
++    }
++  }
++  m_dragging = false;
++  m_pressed.clear();
++  m_pressedDesk = -1;
++  m_pressedClose = m_pressedEmpty = false;
++  updateCursor();
++  redraw();
++}
++
++void WorkspaceOverview::updateCursor() {
++  if (!m_pointerInside || m_wayland == nullptr) {
++    return;
++  }
++  const std::uint32_t shape = m_dragging                           ? WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING
++      : windowAt(m_px, m_py) != nullptr || deskAt(m_px, m_py) >= 0 ? WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER
++                                                                   : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;
++  if (shape != m_cursor) {
++    m_cursor = shape;
++    m_wayland->setCursorShape(m_pointerSerial, shape);
++  }
++}
++
++bool WorkspaceOverview::onPointerEvent(const PointerEvent& event) {
++  if (m_phase == Phase::Closed || m_surface == nullptr) {
++    return false;
++  }
++  const bool ours = event.surface != nullptr && event.surface == m_surface->wlSurface();
++  if (event.type == PointerEvent::Type::Leave) {
++    if (ours) {
++      m_pointerInside = false;
++      m_cursor = 0;
++      redraw();
++    }
++    return ours;
++  }
++  if (event.type == PointerEvent::Type::Enter) {
++    if (!ours) {
++      return false;
++    }
++    m_pointerInside = true;
++    m_pointerSerial = event.serial;
++    m_cursor = 0;
++    m_px = static_cast<float>(event.sx);
++    m_py = static_cast<float>(event.sy);
++    updateCursor();
++    return true;
++  }
++  if (!ours && !m_pointerInside) {
++    // The bar, the dock and the other monitor stay usable; a press there ends the overview.
++    if (event.type == PointerEvent::Type::Button && event.pressed) {
++      close();
++    }
++    return false;
++  }
++  if (m_phase == Phase::Closing) {
++    return true;
++  }
++
++  if (event.type == PointerEvent::Type::Motion) {
++    m_pointerInside = true;
++    m_px = static_cast<float>(event.sx);
++    m_py = static_cast<float>(event.sy);
++    if (!m_pressed.empty() && !m_pressedClose && !m_dragging) {
++      if (std::hypot(m_px - m_pressX, m_py - m_pressY) > Style::dragStartThreshold && m_windows.contains(m_pressed)) {
++        m_dragging = true;
++      }
++    }
++    if (m_pressed.empty() && m_phase == Phase::Open) {
++      if (const Window* window = windowAt(m_px, m_py); window != nullptr) {
++        select(window->address);
++      }
++    }
++    updateCursor();
++    if (m_dragging || deskAt(m_px, m_py) >= 0 || m_py < deskRect(0).y + deskRect(0).h + kDeskLabel + 20.0F) {
++      redraw();
++    }
++    return true;
++  }
++
++  if (event.type == PointerEvent::Type::Button) {
++    m_px = static_cast<float>(event.sx);
++    m_py = static_cast<float>(event.sy);
++    if (event.pressed) {
++      if (event.button == BTN_MIDDLE) {
++        if (const Window* window = windowAt(m_px, m_py); window != nullptr) {
++          closeWindow(window->address);
++        }
++        return true;
++      }
++      if (event.button != BTN_LEFT || m_dragging) {
++        return true;
++      }
++      m_pressX = m_px;
++      m_pressY = m_py;
++      m_pressed.clear();
++      m_pressedDesk = -1;
++      m_pressedClose = m_pressedEmpty = false;
++      if (const Window* window = windowAt(m_px, m_py); window != nullptr) {
++        m_pressed = window->address;
++        select(window->address);
++        const Rect rect = shownRect(*window);
++        m_pressedClose =
++            Rect{
++                .x = rect.x + rect.w - kCloseSize - 12.0F,
++                .y = rect.y + 4.0F,
++                .w = kCloseSize + 8.0F,
++                .h = kCloseSize + 8.0F
++            }
++                .contains(m_px, m_py);
++      } else {
++        m_pressedDesk = deskAt(m_px, m_py);
++        m_pressedEmpty = m_pressedDesk < 0;
++      }
++      return true;
++    }
++    if (event.button != BTN_LEFT) {
++      return true;
++    }
++    if (m_dragging) {
++      endDrag(true);
++      return true;
++    }
++    const std::string pressed = m_pressed;
++    const int desk = m_pressedDesk;
++    const bool wantsClose = m_pressedClose;
++    const bool empty = m_pressedEmpty;
++    m_pressed.clear();
++    m_pressedDesk = -1;
++    m_pressedClose = m_pressedEmpty = false;
++    if (!pressed.empty()) {
++      const Window* window = windowAt(m_px, m_py);
++      if (window != nullptr && window->address == pressed) {
++        if (wantsClose) {
++          closeWindow(pressed);
++        } else {
++          activate(pressed);
++        }
++      }
++    } else if (desk >= 0 && desk == deskAt(m_px, m_py)) {
++      if (desk != m_current) {
++        switchWorkspace(desk);
++      }
++      close();
++    } else if (empty) {
++      close();
++    }
++    return true;
++  }
++  return true;
++}
++
++bool WorkspaceOverview::onKeyboardEvent(const KeyboardEvent& event) {
++  if (m_phase == Phase::Closed || m_phase == Phase::Closing) {
++    return false;
++  }
++  if (!event.pressed || event.preedit) {
++    return true;
++  }
++  const auto matches = [&](KeybindAction action) {
++    return m_config != nullptr && m_config->matchesKeybind(action, event.sym, event.modifiers);
++  };
++  if (matches(KeybindAction::Cancel)) {
++    if (m_dragging) {
++      endDrag(false);
++    } else {
++      close();
++    }
++  } else if (matches(KeybindAction::Validate)) {
++    if (!m_selected.empty()) {
++      activate(m_selected);
++    } else {
++      close();
++    }
++  } else if (matches(KeybindAction::Left)) {
++    moveSelection(-1, 0);
++  } else if (matches(KeybindAction::Right)) {
++    moveSelection(1, 0);
++  } else if (matches(KeybindAction::Up)) {
++    moveSelection(0, -1);
++  } else if (matches(KeybindAction::Down)) {
++    moveSelection(0, 1);
++  } else if (matches(KeybindAction::TabNext)) {
++    switchWorkspace(m_current + 1);
++  } else if (matches(KeybindAction::TabPrevious)) {
++    switchWorkspace(m_current - 1);
++  }
++  return true;
++}
+diff --git a/src/shell/overview/workspace_overview.h b/src/shell/overview/workspace_overview.h
+new file mode 100644
+index 0000000..c2eccb9
+--- /dev/null
++++ b/src/shell/overview/workspace_overview.h
+@@ -0,0 +1,178 @@
++#pragma once
++
++#include "core/timer_manager.h"
++#include "render/animation/animation_manager.h"
++#include "render/core/shared_texture_cache.h"
++#include "system/icon_resolver.h"
++#include "wayland/wayland_seat.h"
++
++#include <cstdint>
++#include <map>
++#include <memory>
++#include <string>
++#include <string_view>
++#include <vector>
++
++class CompositorPlatform;
++class ConfigService;
++class IpcService;
++class LayerSurface;
++class LockScreen;
++class RenderContext;
++class ToplevelLiveCapture;
++class WaylandConnection;
++struct wl_output;
++
++// galaxybook6: overview of the focused monitor (Hyprland). Live previews of the windows of the current workspace and a
++// strip of workspaces above them. Follows the fingers: hyprland.lua sends the gesture as custom socket events
++// (hl.dsp.event), "overview begin up|down", "overview move <travel>", "overview end 0|1", "overview slide <travel>",
++// "overview slide-end <travel>". Closed, it holds no surface, capture session, texture or timer.
++class WorkspaceOverview {
++public:
++  WorkspaceOverview();
++  ~WorkspaceOverview();
++
++  void initialize(
++      WaylandConnection& wayland, RenderContext* renderContext, CompositorPlatform& platform, ConfigService* config,
++      SharedTextureCache* textureCache, const LockScreen* lockScreen
++  );
++  void registerIpc(IpcService& ipc);
++
++  void open();
++  void close();
++  // Drops everything at once: lock, lost output, graphics reset.
++  void abort();
++  void onOutputChange();
++  void onToplevelChange();
++  void onWorkspaceChange();
++
++  bool isActive() const noexcept { return m_phase != Phase::Closed; }
++  bool onPointerEvent(const PointerEvent& event);
++  bool onKeyboardEvent(const KeyboardEvent& event);
++
++private:
++  enum class Phase : std::uint8_t {
++    Closed,
++    Tracking,
++    Opening,
++    Open,
++    Closing,
++  };
++  struct Rect {
++    float x = 0.0F;
++    float y = 0.0F;
++    float w = 0.0F;
++    float h = 0.0F;
++    [[nodiscard]] bool contains(float px, float py) const { return px >= x && py >= y && px < x + w && py < y + h; }
++  };
++  class Events;
++  struct Window;
++  struct Desk;
++  struct Scene;
++
++  void onGesture(std::string_view data);
++  bool start(bool tracking);
++  bool readCompositor();
++  void refresh();
++  void scheduleRefresh(int delayMs);
++  void settle(float target);
++  void finishClose();
++  void beginClosing();
++  void slideTo(int index);
++  void switchWorkspace(int index);
++  void activate(const std::string& address);
++  void focusLater(const std::string& address);
++  static std::string target(const Desk& desk);
++  void moveWindow(const std::string& address, int deskIndex);
++  void closeWindow(const std::string& address);
++  void dispatch(const std::string& lua);
++
++  bool createSurface();
++  void prepareFrame();
++  void buildScene();
++  void layoutDesks(bool animate);
++  void place();
++  void uploadTextures();
++  void pumpCaptures();
++  void redraw();
++  void loadWallpaper();
++  void applyWallpaper();
++
++  [[nodiscard]] Rect shownRect(const Window& window) const;
++  [[nodiscard]] Rect deskRect(std::size_t index) const;
++  [[nodiscard]] bool pageVisible(std::size_t index) const;
++  [[nodiscard]] bool visiblePreviewsReady() const;
++  Window* windowAt(float x, float y);
++  int deskAt(float x, float y) const;
++  void select(const std::string& address);
++  void moveSelection(int dx, int dy);
++  void endDrag(bool drop);
++  void updateCursor();
++
++  WaylandConnection* m_wayland = nullptr;
++  RenderContext* m_renderContext = nullptr;
++  CompositorPlatform* m_platform = nullptr;
++  ConfigService* m_config = nullptr;
++  SharedTextureCache* m_textureCache = nullptr;
++  const LockScreen* m_lockScreen = nullptr;
++  std::unique_ptr<Events> m_events;
++  IconResolver m_iconResolver;
++
++  Phase m_phase = Phase::Closed;
++  std::uint64_t m_session = 0;
++  float m_progress = 0.0F;
++  float m_trackBase = 0.0F;
++  bool m_trackUp = true;
++  bool m_sliding = false;
++  float m_slideBase = 0.0F;
++  float m_scroll = 0.0F;
++  int m_scrollTarget = 0;
++  int m_current = 0;
++
++  wl_output* m_output = nullptr;
++  std::string m_connector;
++  Rect m_monitor;
++  float m_reserved[4] = {0.0F, 0.0F, 0.0F, 0.0F};
++  bool m_coverBars = false;
++  float m_width = 0.0F;
++  float m_height = 0.0F;
++
++  std::vector<Desk> m_desks;
++  std::map<std::string, std::unique_ptr<Window>> m_windows;
++  std::string m_selected;
++  std::string m_chosen;
++  std::string m_returnDesk;
++  int m_startDesk = 0;
++
++  std::unique_ptr<ToplevelLiveCapture> m_capture;
++  std::unique_ptr<LayerSurface> m_surface;
++  AnimationManager m_animations;
++  AnimationManager::Id m_progressAnim = 0;
++  AnimationManager::Id m_scrollAnim = 0;
++  AnimationManager::Id m_layoutAnim = 0;
++  std::unique_ptr<Scene> m_scene;
++  bool m_sceneDirty = true;
++  bool m_shown = false;
++  bool m_opaque = false;
++
++  SharedTextureCache::Lease m_wallpaper;
++
++  Timer m_captureTimer;
++  Timer m_showTimer;
++  Timer m_refreshTimer;
++  Timer m_focusTimer;
++
++  // Pointer
++  float m_px = 0.0F;
++  float m_py = 0.0F;
++  bool m_pointerInside = false;
++  std::uint32_t m_pointerSerial = 0;
++  std::uint32_t m_cursor = 0;
++  std::string m_pressed;
++  int m_pressedDesk = -1;
++  bool m_pressedClose = false;
++  bool m_pressedEmpty = false;
++  float m_pressX = 0.0F;
++  float m_pressY = 0.0F;
++  bool m_dragging = false;
++};
+diff --git a/src/shell/wayland/capture_globals.cpp b/src/shell/wayland/capture_globals.cpp
+index 7f43654..4273048 100644
+--- a/src/shell/wayland/capture_globals.cpp
++++ b/src/shell/wayland/capture_globals.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "ext-image-capture-source-v1-client-protocol.h"
+ #include "ext-image-copy-capture-v1-client-protocol.h"
++#include "linux-dmabuf-v1-client-protocol.h"
+ #include "wlr-screencopy-unstable-v1-client-protocol.h"
+ 
+ #include <algorithm>
+@@ -61,6 +62,13 @@ void ImageCaptureGlobals::onGlobal(
+     m_foreignToplevelSourceManager = static_cast<ext_foreign_toplevel_image_capture_source_manager_v1*>(
+         wl_registry_bind(registry, name, &ext_foreign_toplevel_image_capture_source_manager_v1_interface, bindVersion)
+     );
++    return;
++  }
++
++  // From version 4 on the global sends no format list by itself.
++  if (interface == zwp_linux_dmabuf_v1_interface.name && version >= 4) {
++    m_dmabuf =
++        static_cast<zwp_linux_dmabuf_v1*>(wl_registry_bind(registry, name, &zwp_linux_dmabuf_v1_interface, 4));
+   }
+ }
+ 
+@@ -77,4 +85,8 @@ void ImageCaptureGlobals::releaseGlobals() {
+     ext_foreign_toplevel_image_capture_source_manager_v1_destroy(m_foreignToplevelSourceManager);
+     m_foreignToplevelSourceManager = nullptr;
+   }
++  if (m_dmabuf != nullptr) {
++    zwp_linux_dmabuf_v1_destroy(m_dmabuf);
++    m_dmabuf = nullptr;
++  }
+ }
+diff --git a/src/shell/wayland/capture_globals.h b/src/shell/wayland/capture_globals.h
+index b86ee8d..cf09240 100644
+--- a/src/shell/wayland/capture_globals.h
++++ b/src/shell/wayland/capture_globals.h
+@@ -7,6 +7,7 @@ struct ext_foreign_toplevel_image_capture_source_manager_v1;
+ struct ext_image_copy_capture_manager_v1;
+ struct ext_output_image_capture_source_manager_v1;
+ struct zwlr_screencopy_manager_v1;
++struct zwp_linux_dmabuf_v1;
+ 
+ // wlr-screencopy output capture. Separate from ImageCaptureGlobals so a sibling capture connection binds only this.
+ class ScreencopyGlobals final : public WaylandExtension {
+@@ -35,9 +36,12 @@ public:
+   ext_foreign_toplevel_image_capture_source_manager_v1* foreignToplevelSourceManager() const noexcept {
+     return m_foreignToplevelSourceManager;
+   }
++  // For copies that stay on the GPU (live window previews).
++  zwp_linux_dmabuf_v1* dmabuf() const noexcept { return m_dmabuf; }
+ 
+ private:
+   ext_image_copy_capture_manager_v1* m_copyCaptureManager = nullptr;
+   ext_output_image_capture_source_manager_v1* m_outputSourceManager = nullptr;
+   ext_foreign_toplevel_image_capture_source_manager_v1* m_foreignToplevelSourceManager = nullptr;
++  zwp_linux_dmabuf_v1* m_dmabuf = nullptr;
+ };

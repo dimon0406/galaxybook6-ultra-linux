@@ -1,0 +1,823 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:19:31 +0300
+Subject: [PATCH] Reopen programs from the lock screen and the laptop power
+ button
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ assets/translations/en.json                 |   5 +
+ assets/translations/ru.json                 |   5 +
+ src/app/application.h                       |   2 +
+ src/app/application_ipc.cpp                 |   5 +-
+ src/app/application_ui.cpp                  |  30 +++++
+ src/cli/schema_msg.h                        |   7 +-
+ src/dbus/logind/logind_service.cpp          |  43 +++++++
+ src/dbus/logind/logind_service.h            |   7 ++
+ src/shell/lockscreen/lock_screen.cpp        |  23 ++++
+ src/shell/lockscreen/lock_screen.h          |   5 +
+ src/shell/lockscreen/lock_surface.cpp       | 127 ++++++++++++++++++++
+ src/shell/lockscreen/lock_surface.h         |  12 ++
+ src/shell/session/session_action_runner.cpp |  60 ++++++---
+ src/shell/session/session_ipc.cpp           |  15 ++-
+ src/shell/session/session_ipc.h             |   5 +-
+ src/shell/session/session_reopen.h          |  37 ++++--
+ 16 files changed, 359 insertions(+), 29 deletions(-)
+
+diff --git a/assets/translations/en.json b/assets/translations/en.json
+index 7a4d8fe..479762d 100644
+--- a/assets/translations/en.json
++++ b/assets/translations/en.json
+@@ -985,6 +985,11 @@
+     "authenticating": "Authenticating…",
+     "authentication-failed": "Authentication failed",
+     "caps-lock-on": "Caps Lock is on",
++    "exit": {
++      "logout-cancelled": "Log out cancelled: a program has unsaved work",
++      "reboot-cancelled": "Reboot cancelled: a program has unsaved work",
++      "shutdown-cancelled": "Shutdown cancelled: a program has unsaved work"
++    },
+     "password-cleared": "Password cleared",
+     "password-placeholder": "Password",
+     "ready": "Type your password and press Enter.",
+diff --git a/assets/translations/ru.json b/assets/translations/ru.json
+index a7bb779..8673ec6 100644
+--- a/assets/translations/ru.json
++++ b/assets/translations/ru.json
+@@ -985,6 +985,11 @@
+     "authenticating": "Аутентификация…",
+     "authentication-failed": "Не удалось пройти аутентификацию",
+     "caps-lock-on": "Caps Lock включён",
++    "exit": {
++      "logout-cancelled": "Выход отменён: в программе есть несохранённое",
++      "reboot-cancelled": "Перезагрузка отменена: в программе есть несохранённое",
++      "shutdown-cancelled": "Выключение отменено: в программе есть несохранённое"
++    },
+     "password-cleared": "Пароль удалён",
+     "password-placeholder": "Пароль",
+     "ready": "Введите пароль и нажмите Enter.",
+diff --git a/src/app/application.h b/src/app/application.h
+index 600d2d9..7fab700 100644
+--- a/src/app/application.h
++++ b/src/app/application.h
+@@ -226,6 +226,8 @@ private:
+   void holdTemplatesForWallpaperChange();
+   // Enables the lockscreen DND option when locking and restores the pre-lock state on unlock.
+   void syncLockScreenDoNotDisturb();
++  // galaxybook6: «Reopen programs» covers the laptop power button too.
++  void syncPowerKeyInhibit();
+   void syncPolkitAgent();
+   bool likelySupportsInSessionPolkit() const noexcept;
+   void syncClipboardService();
+diff --git a/src/app/application_ipc.cpp b/src/app/application_ipc.cpp
+index 901806d..48965d5 100644
+--- a/src/app/application_ipc.cpp
++++ b/src/app/application_ipc.cpp
+@@ -5,6 +5,7 @@
+ #include "config/config_types.h"
+ #include "core/log.h"
+ #include "dbus/bluetooth/bluetooth_service.h"
++#include "dbus/logind/logind_service.h"
+ #include "dbus/mpris/mpris_service.h"
+ #include "dbus/network/inetwork_service.h"
+ #include "dbus/notification/kde_notification_client.h"
+@@ -494,7 +495,9 @@ void Application::initIpc() {
+       IpcService::HandlerOptions{.actionEditorVisibility = IpcService::ActionEditorVisibility::Hidden}
+   );
+ 
+-  registerSessionIpc(m_ipcService, m_sessionActionRunner, m_lockScreen, m_configService);
++  registerSessionIpc(m_ipcService, m_sessionActionRunner, m_lockScreen, m_configService, [this] {
++    return m_logindService != nullptr && m_logindService->hasPowerKeyInhibit();
++  });
+ 
+   if (m_powerProfilesService != nullptr) {
+     m_powerProfilesService->registerIpc(m_ipcService, [this](std::string_view profile) {
+diff --git a/src/app/application_ui.cpp b/src/app/application_ui.cpp
+index ee67074..55f8ade 100644
+--- a/src/app/application_ui.cpp
++++ b/src/app/application_ui.cpp
+@@ -42,6 +42,7 @@
+ #include "shell/polkit/polkit_panel.h"
+ #include "shell/session/session_ipc.h"
+ #include "shell/session/session_panel.h"
++#include "shell/session/session_reopen.h"
+ #include "shell/setup_wizard/setup_wizard_panel.h"
+ #include "shell/test/test_panel.h"
+ #include "shell/tooltip/tooltip_manager.h"
+@@ -52,6 +53,7 @@
+ #include "shell/wayland/shell_globals.h"
+ #include "system/brightness_service.h"
+ #include "system/easyeffects_service.h"
++#include "system/process.h"
+ #include "ui/app_icon_colorization.h"
+ #include "ui/controls/context_menu_popup.h"
+ #include "ui/style.h"
+@@ -61,6 +63,7 @@
+ #include <cstdint>
+ #include <optional>
+ #include <string_view>
++#include <thread>
+ #include <utility>
+ 
+ namespace {
+@@ -427,6 +430,33 @@ void Application::initLockScreenAndSession() {
+   m_configService.addReloadCallback(
+       [this] { m_sessionActionRunner.setPowerConfig(m_configService.config().shell.session.power); }, "session-power"
+   );
++  session_reopen::changed() = [this] { syncPowerKeyInhibit(); };
++  syncPowerKeyInhibit();
++}
++
++void Application::syncPowerKeyInhibit() {
++  if (m_logindService == nullptr) {
++    return;
++  }
++  if (!session_reopen::available() || !session_reopen::enabled()) {
++    m_logindService->releasePowerKeyInhibit();
++    return;
++  }
++  if (m_logindService->hasPowerKeyInhibit()) {
++    return;
++  }
++  // Take the button from systemd only if Hyprland has a bind for it, or it would stop working altogether.
++  std::thread([this] {
++    const auto binds = process::runSyncWithTimeout({"hyprctl", "-j", "binds"}, std::chrono::milliseconds(3000));
++    if (!binds.out.contains("XF86PowerOff")) {
++      return;
++    }
++    DeferredCall::callLater([this] {
++      if (m_logindService != nullptr && session_reopen::enabled()) {
++        m_logindService->acquirePowerKeyInhibit();
++      }
++    });
++  }).detach();
+ }
+ 
+ void Application::initInputDispatch() {
+diff --git a/src/cli/schema_msg.h b/src/cli/schema_msg.h
+index ac39189..0f179ba 100644
+--- a/src/cli/schema_msg.h
++++ b/src/cli/schema_msg.h
+@@ -77,9 +77,10 @@ namespace noctalia::cli {
+       "on", "off", "true", "false", "1", "0", "quiet-on", "quiet-off" // galaxybook6: quiet-*: no on-screen label
+   };
+   inline constexpr std::array<std::string_view, 2> kMsgPowerCycleDirectionChoices{"next", "prev"};
+-  inline constexpr std::array<std::string_view, 7> kMsgSessionActionChoices{"lock",    "suspend", "lock-and-suspend",
+-                                                                            "logout",  "reboot",  "reboot-uefi",
+-                                                                            "shutdown"};
++  inline constexpr std::array<std::string_view, 8> kMsgSessionActionChoices{
++      "lock", "suspend", "lock-and-suspend", "logout", "reboot", "reboot-uefi", "shutdown",
++      "power-key" // galaxybook6: laptop power button, acts only while Noctalia holds the logind power key inhibit
++  };
+   inline constexpr std::array<std::string_view, 2> kMsgTaskbarCycleDirectionChoices{"next", "prev"};
+   inline constexpr std::array<std::string_view, 3> kMsgThemeModeSetModeChoices{"dark", "light", "auto"};
+   inline constexpr std::array<std::string_view, 2> kMsgWorkspaceSwitchDirectionChoices{"next", "prev"};
+diff --git a/src/dbus/logind/logind_service.cpp b/src/dbus/logind/logind_service.cpp
+index 0a1cb8e..18da63c 100644
+--- a/src/dbus/logind/logind_service.cpp
++++ b/src/dbus/logind/logind_service.cpp
+@@ -77,6 +77,7 @@ LogindService::LogindService(SystemBus& bus) : m_bus(bus) {
+ LogindService::~LogindService() {
+   releaseSleepDelayInhibit();
+   releaseIdleInhibit();
++  releasePowerKeyInhibit();
+ }
+ 
+ void LogindService::ensureSessionLockMonitor() {
+@@ -196,6 +197,48 @@ void LogindService::releaseIdleInhibit() {
+   kLog.debug("logind idle inhibit released");
+ }
+ 
++bool LogindService::acquirePowerKeyInhibit() {
++  if (m_powerKeyInhibitFd >= 0) {
++    return true;
++  }
++  if (m_managerProxy == nullptr) {
++    return false;
++  }
++  try {
++    sdbus::UnixFd fd;
++    m_managerProxy->callMethod("Inhibit")
++        .onInterface(kLogindManagerInterface)
++        .withArguments(
++            std::string("handle-power-key"), std::string("noctalia"), std::string("Reopen programs"),
++            std::string("block")
++        )
++        .storeResultsTo(fd);
++    const int raw = fd.release();
++    if (!setCloexec(raw)) {
++      kLog.warn("logind power key inhibit returned unusable fd");
++      if (raw >= 0) {
++        ::close(raw);
++      }
++      return false;
++    }
++    m_powerKeyInhibitFd = raw;
++    kLog.info("logind power key inhibit acquired");
++    return true;
++  } catch (const sdbus::Error& e) {
++    kLog.warn("failed to acquire logind power key inhibit: {}", e.what());
++    return false;
++  }
++}
++
++void LogindService::releasePowerKeyInhibit() {
++  if (m_powerKeyInhibitFd < 0) {
++    return;
++  }
++  ::close(m_powerKeyInhibitFd);
++  m_powerKeyInhibitFd = -1;
++  kLog.info("logind power key inhibit released");
++}
++
+ bool LogindService::acquireSleepDelayInhibit() {
+   if (m_sleepDelayInhibitFd >= 0) {
+     return true;
+diff --git a/src/dbus/logind/logind_service.h b/src/dbus/logind/logind_service.h
+index bd51d64..6d65f60 100644
+--- a/src/dbus/logind/logind_service.h
++++ b/src/dbus/logind/logind_service.h
+@@ -31,6 +31,12 @@ public:
+   bool acquireIdleInhibit();
+   void releaseIdleInhibit();
+ 
++  // galaxybook6: while held, logind leaves the power key to us. The lock dies with the process,
++  // so if Noctalia is not running the key powers off through logind as usual.
++  bool acquirePowerKeyInhibit();
++  void releasePowerKeyInhibit();
++  bool hasPowerKeyInhibit() const noexcept { return m_powerKeyInhibitFd >= 0; }
++
+   bool acquireSleepDelayInhibit();
+   void releaseSleepDelayInhibit();
+ 
+@@ -46,4 +52,5 @@ private:
+   SessionLockCallback m_unlockCallback;
+   int m_idleInhibitFd = -1;
+   int m_sleepDelayInhibitFd = -1;
++  int m_powerKeyInhibitFd = -1;
+ };
+diff --git a/src/shell/lockscreen/lock_screen.cpp b/src/shell/lockscreen/lock_screen.cpp
+index ac20ccb..0776655 100644
+--- a/src/shell/lockscreen/lock_screen.cpp
++++ b/src/shell/lockscreen/lock_screen.cpp
+@@ -164,6 +164,19 @@ void LockScreen::setLoginBoxServices(
+   }
+ }
+ 
++void LockScreen::setExitNotice(std::string text, bool isError) {
++  if (!isActive()) {
++    text.clear();
++  }
++  m_exitNotice = std::move(text);
++  m_exitNoticeIsError = isError;
++  for (auto& instance : m_instances) {
++    if (instance.surface != nullptr) {
++      instance.surface->setExitNotice(m_exitNotice, m_exitNoticeIsError);
++    }
++  }
++}
++
+ bool LockScreen::lock() {
+   if (m_wayland == nullptr || m_renderContext == nullptr) {
+     invalidateDesktopCaptures();
+@@ -331,6 +344,7 @@ void LockScreen::finishUnlock() {
+   clearSensitiveString(m_password);
+   m_status.clear();
+   m_statusIsError = false;
++  m_exitNotice.clear();
+   m_wayland->stopKeyRepeat();
+   invalidateDesktopCaptures();
+   m_activeTransition.reset();
+@@ -939,6 +953,7 @@ void LockScreen::handleFinished(void* data, ext_session_lock_v1* /*lock*/) {
+   clearSensitiveString(self->m_password);
+   self->m_status.clear();
+   self->m_statusIsError = false;
++  self->m_exitNotice.clear();
+   self->invalidateDesktopCaptures();
+   self->m_activeTransition.reset();
+   self->m_transitionSuppressed = false;
+@@ -1340,6 +1355,14 @@ void LockScreen::createInstance(const WaylandOutput& output) {
+   surface->setLoginBoxServices(m_sessionActions, m_mpris, m_weather, m_httpClient);
+   surface->setPromptState(m_user, m_password, m_status, m_statusIsError, m_authenticating);
+   applyIndicatorsToSurface(*surface);
++  surface->setExitNotice(m_exitNotice, m_exitNoticeIsError);
++  surface->setOnReopenToggled([this] {
++    for (auto& instance : m_instances) {
++      if (instance.surface != nullptr) {
++        instance.surface->requestUpdate();
++      }
++    }
++  });
+ 
+   surface->setBlackout(!isInteractiveOutput(output));
+ 
+diff --git a/src/shell/lockscreen/lock_screen.h b/src/shell/lockscreen/lock_screen.h
+index 2dca488..1b44af7 100644
+--- a/src/shell/lockscreen/lock_screen.h
++++ b/src/shell/lockscreen/lock_screen.h
+@@ -53,6 +53,9 @@ public:
+       SessionActionRunner* sessionActions, MprisService* mpris, const WeatherService* weather, HttpClient* httpClient
+   );
+   bool lock();
++  /// galaxybook6: result of closing programs before shutdown, shown next to the session buttons.
++  /// Never touches the password prompt or authentication; cleared on unlock.
++  void setExitNotice(std::string text, bool isError);
+   void primeDesktopCaptures();
+   void clearPrimedDesktopCaptures();
+   void unlock();
+@@ -176,6 +179,8 @@ private:
+   std::string m_status;
+   wl_surface* m_pointerSurface = nullptr;
+   bool m_statusIsError = false;
++  std::string m_exitNotice;
++  bool m_exitNoticeIsError = false;
+   bool m_authenticating = false;
+   std::uint64_t m_authGeneration = 0;
+   bool m_lockPending = false;
+diff --git a/src/shell/lockscreen/lock_surface.cpp b/src/shell/lockscreen/lock_surface.cpp
+index bab3d2f..4da0f73 100644
+--- a/src/shell/lockscreen/lock_surface.cpp
++++ b/src/shell/lockscreen/lock_surface.cpp
+@@ -18,12 +18,14 @@
+ #include "shell/render/wallpaper_node.h"
+ #include "shell/session/session_action_meta.h"
+ #include "shell/session/session_action_runner.h"
++#include "shell/session/session_reopen.h"
+ #include "system/weather_service.h"
+ #include "time/time_format.h"
+ #include "ui/builders.h"
+ #include "ui/controls/button.h"
+ #include "ui/controls/image.h"
+ #include "ui/controls/label.h"
++#include "ui/controls/toggle.h"
+ #include "ui/palette.h"
+ #include "ui/style.h"
+ #include "util/clamp.h"
+@@ -531,6 +533,58 @@ LockSurface::LockSurface(WaylandConnection& connection, ConfigService* config) :
+       })
+   );
+ 
++  // galaxybook6: the switch and the cancel message are a card of their own, so that the login box stays as it is.
++  m_root.addChild(
++      ui::flex(
++          FlexDirection::Horizontal,
++          {
++              .out = &m_reopenPanel,
++              .align = FlexAlign::Center,
++              .justify = FlexJustify::Start,
++              .gap = Style::spaceMd,
++              .widthPolicy = FlexSizePolicy::Fill,
++              .heightPolicy = FlexSizePolicy::Content,
++              .visible = false,
++              .participatesInLayout = false,
++              .configure = [](Flex& flex) { flex.setZIndex(7); },
++          }
++      )
++  );
++  m_reopenPanel->addChild(
++      ui::toggle({
++          .out = &m_reopenToggle,
++          .checkedImmediate = session_reopen::enabled(),
++          .toggleSize = ToggleSize::Small,
++          .onChange =
++              [this](bool checked) {
++                session_reopen::setEnabled(checked);
++                focusPasswordField(); // the keyboard always stays with the password
++                if (m_onReopenToggled) {
++                  m_onReopenToggled();
++                }
++              },
++      })
++  );
++  m_reopenPanel->addChild(
++      ui::label({
++          .out = &m_reopenLabel,
++          .text = i18n::tr("session.reopen-programs"),
++          .fontSize = Style::fontSizeCaption,
++          .color = colorSpecFromRole(ColorRole::OnSurface),
++          .maxLines = 1,
++      })
++  );
++  m_reopenPanel->addChild(
++      ui::label({
++          .out = &m_exitNoticeLabel,
++          .fontSize = Style::fontSizeCaption,
++          .color = colorSpecFromRole(ColorRole::Error),
++          .maxLines = 1,
++          .textAlign = TextAlign::End,
++          .configure = [](Label& label) { label.setFlexGrow(1.0F); },
++      })
++  );
++
+   m_loginPanel->addChild(
+       ui::flex(
+           FlexDirection::Horizontal,
+@@ -783,6 +837,43 @@ void LockSurface::focusPasswordField() {
+   m_inputDispatcher.setFocus(m_passwordField->inputArea());
+ }
+ 
++void LockSurface::setExitNotice(std::string text, bool isError) {
++  if (m_exitNotice == text && m_exitNoticeIsError == isError) {
++    return;
++  }
++  m_exitNotice = std::move(text);
++  m_exitNoticeIsError = isError;
++  if (isError && !m_exitNotice.empty()) {
++    focusPasswordField(); // the pressed button took the focus and the session goes on: the password is typed next
++  }
++  requestLayout();
++}
++
++// The switch shares its state with the session menu: read it again on every update.
++void LockSurface::updateReopenPanel() {
++  if (m_reopenPanel == nullptr) {
++    return;
++  }
++  const auto style = resolveLoginStyle();
++  const bool shown = m_locked && !m_blackout && isLoginBoxEnabled();
++  const bool toggle = shown
++      && style.layout == lockscreen_login_box::LayoutMode::Regular
++      && style.showSessionButtons
++      && !m_sessionButtons.empty()
++      && session_reopen::available();
++  m_reopenToggle->setVisible(toggle);
++  m_reopenLabel->setVisible(toggle);
++  if (toggle && m_reopenToggle->checked() != session_reopen::enabled()) {
++    m_reopenToggle->setChecked(session_reopen::enabled());
++  }
++  m_exitNoticeLabel->setVisible(shown && !m_exitNotice.empty());
++  m_exitNoticeLabel->setText(m_exitNotice);
++  m_exitNoticeLabel->setColor(
++      colorSpecFromRole(m_exitNoticeIsError ? ColorRole::Error : ColorRole::OnSurfaceVariant)
++  );
++  m_reopenPanel->setVisible(toggle || (shown && !m_exitNotice.empty()));
++}
++
+ void LockSurface::setPromptState(
+     std::string user, std::string password, std::string status, bool error, bool authenticating
+ ) {
+@@ -1343,6 +1434,7 @@ void LockSurface::layoutScene(std::uint32_t width, std::uint32_t height) {
+     if (m_authPanel != nullptr) {
+       m_authPanel->setVisible(false);
+     }
++    m_reopenPanel->setVisible(false);
+     layoutTransitionCover();
+     syncTransitionCover();
+     return;
+@@ -1664,6 +1756,8 @@ void LockSurface::layoutScene(std::uint32_t width, std::uint32_t height) {
+ 
+   m_loginPanel->arrange(renderer, LayoutRect{panelX, panelY, panelWidth, panelHeight});
+ 
++  float belowY = panelY + panelHeight + Style::spaceSm;
++  float aboveY = panelY - Style::spaceSm;
+   // Auth panel: sibling above/below the login box (flips below when near the top edge).
+   if (m_authPanel != nullptr && m_authLabel != nullptr) {
+     bool statusError = false;
+@@ -1701,7 +1795,38 @@ void LockSurface::layoutScene(std::uint32_t width, std::uint32_t height) {
+       const float authYBelow = panelY + panelHeight + authGap;
+       const float authY = (authYAbove >= Style::spaceLg) ? authYAbove : authYBelow;
+       m_authPanel->arrange(renderer, LayoutRect{authX, authY, authW, authH});
++      if (authY < panelY) {
++        aboveY = authY - authGap;
++      } else {
++        belowY = authY + authH + authGap;
++      }
++    }
++  }
++
++  // galaxybook6: the card with the switch goes under the login box, or above it if there is no room.
++  updateReopenPanel();
++  if (m_reopenPanel->visible()) {
++    const float scale = regular ? contentScale : 1.0F;
++    const float padH = Style::spaceLg * scale;
++    const float cardH = std::round(Style::controlHeight * scale);
++    m_reopenToggle->setScale(scale);
++    m_reopenLabel->setFontSize(captionSize);
++    m_exitNoticeLabel->setFontSize(captionSize);
++    float noticeMax = panelWidth - padH * 2.0F;
++    if (m_reopenToggle->visible()) {
++      m_reopenLabel->measure(renderer);
++      m_reopenToggle->layout(renderer);
++      noticeMax -= m_reopenToggle->width() + m_reopenLabel->width() + Style::spaceMd * 2.0F;
+     }
++    m_exitNoticeLabel->setMaxWidth(std::max(0.0F, noticeMax));
++    m_exitNoticeLabel->setEllipsize(TextEllipsize::End);
++    m_reopenPanel->setPadding(0.0F, padH);
++    m_reopenPanel->setFill(loginStyle.panelFill);
++    m_reopenPanel->setBorder(colorForRole(ColorRole::OutlineVariant, loginStyle.panelOpacity), Style::borderWidth);
++    m_reopenPanel->setStyleRadius(loginStyle.panelRadius);
++    m_reopenPanel->setSoftness(1.0F);
++    const float cardY = belowY + cardH + Style::spaceSm <= sh ? belowY : std::max(Style::spaceSm, aboveY - cardH);
++    m_reopenPanel->arrange(renderer, LayoutRect{panelX, cardY, panelWidth, cardH});
+   }
+   layoutTransitionCover();
+   syncTransitionCover();
+@@ -1722,6 +1847,8 @@ void LockSurface::updateCopy() {
+     }
+   }
+ 
++  updateReopenPanel();
++
+   const lockscreen_login_box::LoginBoxStyle style = resolveLoginStyle();
+ 
+   if (m_authPanel != nullptr && m_authLabel != nullptr) {
+diff --git a/src/shell/lockscreen/lock_surface.h b/src/shell/lockscreen/lock_surface.h
+index 0751ee5..56e657d 100644
+--- a/src/shell/lockscreen/lock_surface.h
++++ b/src/shell/lockscreen/lock_surface.h
+@@ -39,6 +39,7 @@ class LockscreenTransitionCover;
+ class MprisService;
+ class Renderer;
+ class SessionActionRunner;
++class Toggle;
+ class WallpaperNode;
+ class WeatherService;
+ struct KeyboardEvent;
+@@ -76,6 +77,8 @@ public:
+   void setBackgroundStyle(float blurIntensity, float tintIntensity, const ColorSpec& tintColor);
+   void setBlackout(bool blackout);
+   bool isBlackout() const noexcept { return m_blackout; }
++  void setExitNotice(std::string text, bool isError);
++  void setOnReopenToggled(std::function<void()> callback) { m_onReopenToggled = std::move(callback); }
+   void setOnLogin(std::function<void()> onLogin);
+   void setOnCycleLayout(std::function<void()> onCycleLayout);
+   void setOnPasswordChanged(std::function<void(const std::string&)> onPasswordChanged);
+@@ -145,6 +148,7 @@ private:
+   void updateCopy();
+   void syncRegularExtras(Renderer& renderer);
+   void rebuildSessionButtons();
++  void updateReopenPanel();
+   void ensureLayoutChipInPasswordRow();
+   std::vector<SessionPanelActionConfig> resolveSessionActions() const;
+   lockscreen_login_box::LoginBoxStyle resolveLoginStyle() const;
+@@ -195,6 +199,14 @@ private:
+   Button* m_layoutChip = nullptr;
+   Flex* m_sessionRow = nullptr;
+   std::vector<Button*> m_sessionButtons;
++  // galaxybook6: «Reopen programs» and the exit notice, a separate card next to the login box.
++  Flex* m_reopenPanel = nullptr;
++  Label* m_reopenLabel = nullptr;
++  Toggle* m_reopenToggle = nullptr;
++  Label* m_exitNoticeLabel = nullptr;
++  std::string m_exitNotice;
++  bool m_exitNoticeIsError = false;
++  std::function<void()> m_onReopenToggled;
+   SharedTextureCache* m_textureCache = nullptr;
+   SharedTextureCache::Lease m_wallpaperLease;
+   SharedTextureCache::Lease m_pendingWallpaperLease;
+diff --git a/src/shell/session/session_action_runner.cpp b/src/shell/session/session_action_runner.cpp
+index 30d341e..c2f94a9 100644
+--- a/src/shell/session/session_action_runner.cpp
++++ b/src/shell/session/session_action_runner.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "compositors/compositor_detect.h"
+ #include "compositors/compositor_platform.h"
++#include "core/deferred_call.h"
+ #include "core/log.h"
+ #include "i18n/i18n.h"
+ #include "notification/notifications.h"
+@@ -214,19 +215,46 @@ namespace {
+   }
+ 
+   // galaxybook6: Reopen programs: before the hooks and the action itself.
+-  bool reopenAllowsExit(const std::string& actionName, bool locked) {
+-    if (!leavesSession(actionName) || session_reopen::prepareExit(actionName, locked)) {
++  // Worker thread; on the lock screen progress and cancelling are shown without program names.
++  bool reopenAllowsExit(const std::string& actionName, bool locked, LockScreen& lockScreen) {
++    if (!leavesSession(actionName) || !session_reopen::available() || !session_reopen::enabled()) {
+       return true;
+     }
++    const auto notice = [&lockScreen, locked](std::string_view key, bool isError) {
++      if (locked) {
++        DeferredCall::callLater([&lockScreen, text = key.empty() ? std::string{} : i18n::tr(key), isError] {
++          lockScreen.setExitNotice(text, isError);
++        });
++      }
++    };
++    const bool reboot = actionName == "reboot" || actionName == "reboot_uefi";
++    switch (session_reopen::prepareExit(actionName, locked)) {
++    case session_reopen::Exit::Go:
++      notice({}, false);
++      return true;
++    case session_reopen::Exit::Busy:
++      kLog.info("{}: programs are already being closed", actionName);
++      return false;
++    case session_reopen::Exit::Cancelled:
++      break;
++    }
+     kLog.info("{}: cancelled while closing programs", actionName);
++    notice(
++        actionName == "logout" ? "lockscreen.exit.logout-cancelled"
++            : reboot           ? "lockscreen.exit.reboot-cancelled"
++                               : "lockscreen.exit.shutdown-cancelled",
++        true
++    );
+     return false;
+   }
+ 
+-  void
+-  runPowerAction(std::function<bool()> hook, std::function<bool()> action, std::string_view actionName, bool locked) {
+-    std::thread([hook = std::move(hook), action = std::move(action), actionName = std::string(actionName),
++  void runPowerAction(
++      std::function<bool()> hook, std::function<bool()> action, std::string_view actionName, bool locked,
++      LockScreen& lockScreen
++  ) {
++    std::thread([&lockScreen, hook = std::move(hook), action = std::move(action), actionName = std::string(actionName),
+                  locked] mutable {
+-      if (!reopenAllowsExit(actionName, locked)) {
++      if (!reopenAllowsExit(actionName, locked, lockScreen)) {
+         return;
+       }
+       // A failing hook (e.g. killing an app that isn't running) must not block the action.
+@@ -239,10 +267,12 @@ namespace {
+     }).detach();
+   }
+ 
+-  void runShellCommand(std::function<bool()> hook, std::string command, std::string_view actionName, bool locked) {
+-    std::thread([hook = std::move(hook), command = std::move(command), actionName = std::string(actionName),
++  void runShellCommand(
++      std::function<bool()> hook, std::string command, std::string_view actionName, bool locked, LockScreen& lockScreen
++  ) {
++    std::thread([&lockScreen, hook = std::move(hook), command = std::move(command), actionName = std::string(actionName),
+                  locked] mutable {
+-      if (!reopenAllowsExit(actionName, locked)) {
++      if (!reopenAllowsExit(actionName, locked, lockScreen)) {
+         return;
+       }
+       if (hook && !hook()) {
+@@ -275,7 +305,7 @@ void SessionActionRunner::setPowerConfig(const ShellSessionConfig::ShellSessionP
+ void SessionActionRunner::invoke(const SessionPanelActionConfig& cfg) const {
+   const bool locked = m_lockScreen.isActive();
+   if (cfg.command.has_value() && !StringUtils::trim(*cfg.command).empty()) {
+-    runShellCommand(hookFor(cfg.action), StringUtils::trim(*cfg.command), cfg.action, locked);
++    runShellCommand(hookFor(cfg.action), StringUtils::trim(*cfg.command), cfg.action, locked, m_lockScreen);
+     return;
+   }
+ 
+@@ -285,11 +315,11 @@ void SessionActionRunner::invoke(const SessionPanelActionConfig& cfg) const {
+   }
+ 
+   if (cfg.action == "logout") {
+-    runPowerAction(m_hooks.onLogout, [platform = &m_platform] { return platform->requestSessionExit(); }, "logout", locked);
++    runPowerAction(m_hooks.onLogout, [platform = &m_platform] { return platform->requestSessionExit(); }, "logout", locked, m_lockScreen);
+     return;
+   }
+   if (cfg.action == "suspend") {
+-    runPowerAction({}, [this] { return requestSuspendDetached(); }, "suspend", locked);
++    runPowerAction({}, [this] { return requestSuspendDetached(); }, "suspend", locked, m_lockScreen);
+     return;
+   }
+   if (cfg.action == "lock_and_suspend") {
+@@ -299,7 +329,7 @@ void SessionActionRunner::invoke(const SessionPanelActionConfig& cfg) const {
+     return;
+   }
+   if (cfg.action == "reboot") {
+-    runPowerAction(m_hooks.onReboot, [this] { return requestRebootDetached(); }, "reboot", locked);
++    runPowerAction(m_hooks.onReboot, [this] { return requestRebootDetached(); }, "reboot", locked, m_lockScreen);
+     return;
+   }
+   if (cfg.action == "reboot_uefi") {
+@@ -308,11 +338,11 @@ void SessionActionRunner::invoke(const SessionPanelActionConfig& cfg) const {
+       kLog.error("reboot_uefi: requires systemd and a UEFI boot");
+       return;
+     }
+-    runPowerAction(m_hooks.onReboot, [this] { return requestRebootUefiDetached(); }, "reboot_uefi", locked);
++    runPowerAction(m_hooks.onReboot, [this] { return requestRebootUefiDetached(); }, "reboot_uefi", locked, m_lockScreen);
+     return;
+   }
+   if (cfg.action == "shutdown") {
+-    runPowerAction(m_hooks.onShutdown, [this] { return requestShutdownDetached(); }, "shutdown", locked);
++    runPowerAction(m_hooks.onShutdown, [this] { return requestShutdownDetached(); }, "shutdown", locked, m_lockScreen);
+     return;
+   }
+   if (cfg.action == "lock") {
+diff --git a/src/shell/session/session_ipc.cpp b/src/shell/session/session_ipc.cpp
+index bdcf50d..d1600a4 100644
+--- a/src/shell/session/session_ipc.cpp
++++ b/src/shell/session/session_ipc.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include <string>
+ #include <string_view>
++#include <utility>
+ 
+ namespace {
+ 
+@@ -25,14 +26,24 @@ namespace {
+ 
+ } // namespace
+ 
+-void registerSessionIpc(IpcService& ipc, SessionActionRunner& runner, LockScreen& lockScreen, ConfigService& config) {
+-  const auto dispatch = [&runner, &lockScreen, &config](const std::string& args) -> std::string {
++void registerSessionIpc(
++    IpcService& ipc, SessionActionRunner& runner, LockScreen& lockScreen, ConfigService& config,
++    std::function<bool()> ownsPowerKey
++) {
++  const auto dispatch = [&runner, &lockScreen, &config, ownsPowerKey = std::move(ownsPowerKey)](const std::string& args) -> std::string {
+     const auto parts = noctalia::ipc::splitWords(args);
+     if (parts.empty()) {
+       return "error: session requires <lock|suspend|lock-and-suspend|logout|reboot|reboot-uefi|shutdown>\n";
+     }
+ 
+     const std::string& ipcAction = parts[0];
++    // galaxybook6: the power button. Without the inhibitor systemd shuts down by itself: do not step in twice.
++    if (ipcAction == "power-key") {
++      if (ownsPowerKey && ownsPowerKey()) {
++        runner.invoke(builtinAction("shutdown"));
++      }
++      return "ok\n";
++    }
+     const auto action = session_action::canonicalActionName(ipcAction);
+     if (!action.has_value()) {
+       return unknownSessionActionError(ipcAction);
+diff --git a/src/shell/session/session_ipc.h b/src/shell/session/session_ipc.h
+index feda4a8..3024d95 100644
+--- a/src/shell/session/session_ipc.h
++++ b/src/shell/session/session_ipc.h
+@@ -1,8 +1,11 @@
+ #pragma once
+ 
++#include <functional>
++
+ class ConfigService;
+ class IpcService;
+ class LockScreen;
+ class SessionActionRunner;
+ 
+-void registerSessionIpc(IpcService& ipc, SessionActionRunner& runner, LockScreen& lockScreen, ConfigService& config);
++void registerSessionIpc(IpcService& ipc, SessionActionRunner& runner, LockScreen& lockScreen, ConfigService& config, std::function<bool()> ownsPowerKey
++);
+diff --git a/src/shell/session/session_reopen.h b/src/shell/session/session_reopen.h
+index 462a430..03f6e57 100644
+--- a/src/shell/session/session_reopen.h
++++ b/src/shell/session/session_reopen.h
+@@ -7,9 +7,11 @@
+ #include "compositors/compositor_detect.h"
+ #include "system/process.h"
+ 
++#include <chrono>
+ #include <cstdlib>
+ #include <filesystem>
+ #include <fstream>
++#include <functional>
+ #include <string>
+ #include <string_view>
+ #include <system_error>
+@@ -41,6 +43,12 @@ namespace session_reopen {
+     return std::filesystem::exists(marker(), ec);
+   }
+ 
++  // The switch is changed from the session menu and the lock screen; whoever depends on it is told here (main thread).
++  inline std::function<void()>& changed() {
++    static std::function<void()> callback;
++    return callback;
++  }
++
+   inline void setEnabled(bool on) {
+     std::error_code ec;
+     if (on) {
+@@ -49,20 +57,35 @@ namespace session_reopen {
+     } else {
+       std::filesystem::remove(marker(), ec);
+     }
++    if (changed()) {
++      changed()();
++    }
+   }
+ 
+-  // Worker thread: remember the programs and close them. The helper waits until the user answers
+-  // programs that ask about unsaved work. false = leaving was cancelled.
+-  inline bool prepareExit(std::string_view action, bool locked) {
++  enum class Exit {
++    Go,        // free to leave
++    Cancelled, // a program still asks about unsaved work, or the user cancelled
++    Busy,      // already closing: pressed again
++  };
++
++  // Worker thread: remember the programs and close them. While unlocked the helper waits until the user answers
++  // programs that ask about unsaved work; on the lock screen nobody can answer, so it cancels after a few seconds.
++  inline Exit prepareExit(std::string_view action, bool locked) {
+     if (!available() || !enabled()) {
+-      return true;
++      return Exit::Go;
+     }
+-    std::vector<std::string> args{helper().string(), "leave", std::string(action)};
++    std::vector<std::string> args{helper().string(), "leave", std::string(action), "--busy"};
+     if (locked) {
+       args.emplace_back("--locked");
+     }
+-    // 75 (EX_TEMPFAIL): cancelled by the user; a failure of the helper itself does not stop leaving.
+-    return process::runSync(args).exitCode != 75;
++    // While locked the helper takes at most 10 s. If it hangs, nobody knows whether the programs closed: do not shut down.
++    const process::RunResult result =
++        locked ? process::runSyncWithTimeout(args, std::chrono::seconds(12)) : process::runSync(args);
++    if (result.timedOut || result.exitCode == 75) {
++      return Exit::Cancelled;
++    }
++    // A failure of the helper itself (before it closes anything) does not stop leaving.
++    return result.exitCode == 76 ? Exit::Busy : Exit::Go;
+   }
+ 
+ } // namespace session_reopen

@@ -1,0 +1,9 @@
+pre_remove() {
+  rm -rf /var/lib/galaxybook6-libcamera-awb/ipa /var/lib/galaxybook6-libcamera-awb/disabled
+}
+post_remove() {
+  case ${LANG:-} in
+    ru*) echo "  Модуль баланса белого Galaxy Book удалён; после перезапуска WirePlumber работает штатный." ;;
+    *) echo "  Galaxy Book white balance module removed; the stock one is used after WirePlumber restarts." ;;
+  esac
+}

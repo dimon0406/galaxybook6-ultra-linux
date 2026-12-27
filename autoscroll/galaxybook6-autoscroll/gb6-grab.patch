@@ -1,0 +1,185 @@
+diff --git a/crates/middle-scroll-linux/src/daemon.rs b/crates/middle-scroll-linux/src/daemon.rs
+index e343d60..e7ee037 100644
+--- a/crates/middle-scroll-linux/src/daemon.rs
++++ b/crates/middle-scroll-linux/src/daemon.rs
+@@ -109,8 +109,11 @@ pub fn run(args: &Args, cfg: ResolvedConfig) -> anyhow::Result<()> {
+     let output = Output::new(cfg.dry_run, cfg.trigger_button.key_code(), keys, axes)?;
+     if grab {
+         for mouse in slots.iter_mut().filter_map(|s| s.mouse.as_mut()) {
+-            mouse.grab()?;
+-            debug!(path = %mouse.path().display(), "grabbed mouse");
++            if mouse.grab_when_released()? {
++                debug!(path = %mouse.path().display(), "grabbed mouse");
++            } else {
++                info!(path = %mouse.path().display(), "a button is down; the mouse is taken once it is released");
++            }
+         }
+     }
+ 
+@@ -326,7 +329,7 @@ fn slot_specs(cfg: &ResolvedConfig) -> Vec<SlotSpec> {
+ fn open_mouse(path: &Path, grab: bool) -> Result<PhysicalMouse, DaemonError> {
+     let mut mouse = PhysicalMouse::open(path)?;
+     if grab {
+-        mouse.grab()?;
++        mouse.grab_when_released()?;
+     }
+     Ok(mouse)
+ }
+@@ -851,7 +854,7 @@ impl<'a> Daemon<'a> {
+ 
+     fn shutdown(&mut self) {
+         self.abort_gesture();
+-        self.output.flush();
++        self.output.release_all_buttons();
+         // Removes the socket file.
+         self.control = None;
+         info!("shutting down");
+@@ -926,6 +929,20 @@ impl<'a> Daemon<'a> {
+         let Some(mouse) = self.slots[index].mouse.as_mut() else {
+             return;
+         };
++        if self.grab && !mouse.is_grabbed() {
++            // The compositor still gets these events itself. Forwarding them too would double them.
++            let read = mouse.fetch_events().map(Iterator::count);
++            let grabbed = mouse.grab_when_released();
++            match (read, grabbed) {
++                (Err(err), _) if err.kind() != io::ErrorKind::WouldBlock => {
++                    self.disconnect(index, &err.to_string());
++                }
++                (_, Err(err)) => self.disconnect(index, &err.to_string()),
++                (_, Ok(true)) => info!("buttons released; the mouse is taken"),
++                _ => {}
++            }
++            return;
++        }
+         let result = mouse
+             .fetch_events()
+             .map(|events| self.events.extend(events));
+@@ -1036,6 +1053,7 @@ impl<'a> Daemon<'a> {
+ 
+     fn passthrough(&mut self, event: CoreInputEvent) {
+         if let Some(action) = event_router::passthrough_action(event) {
++            self.gb6.clicked(&action);
+             self.output.push_action(&action);
+         }
+     }
+@@ -1066,6 +1084,7 @@ impl<'a> Daemon<'a> {
+                 }
+                 _ => {}
+             }
++            self.gb6.clicked(&action);
+             self.output.push_action(&action);
+         }
+         if self.engine.state() == EngineState::Scrolling {
+@@ -1942,6 +1961,7 @@ mod tests {
+ 
+ 
+ /// galaxybook6-autoscroll additions (patch gb6-overlay.patch), enabled from the environment only:
++/// * `WHEELTANI_GB6_CLICKS=<socket>` (gb6-grab.patch) — a datagram "K" after every left or right click;
+ /// * `WHEELTANI_GB6_HOLD_BUTTON=1` — hold the unused BTN_TASK on the virtual mouse while scrolling, so the
+ ///   compositor keeps the wheel events on the window where scrolling started (implicit pointer grab) while
+ ///   the cursor itself moves freely;
+@@ -1953,20 +1973,40 @@ struct Gb6 {
+     held: bool,
+     last: (i32, i32),
+     sock: Option<(std::os::unix::net::UnixDatagram, PathBuf)>,
++    clicks: Option<(std::os::unix::net::UnixDatagram, PathBuf)>,
+ }
+ 
+ impl Gb6 {
+     fn from_env() -> Self {
+-        let sock = std::env::var_os("WHEELTANI_GB6_OVERLAY").and_then(|p| {
+-            let s = std::os::unix::net::UnixDatagram::unbound().ok()?;
+-            s.set_nonblocking(true).ok()?;
+-            Some((s, PathBuf::from(p)))
+-        });
++        let open = |name: &str| {
++            std::env::var_os(name).and_then(|p| {
++                let s = std::os::unix::net::UnixDatagram::unbound().ok()?;
++                s.set_nonblocking(true).ok()?;
++                Some((s, PathBuf::from(p)))
++            })
++        };
++        let sock = open("WHEELTANI_GB6_OVERLAY");
++        let clicks = open("WHEELTANI_GB6_CLICKS");
+         Self {
+             hold_button: std::env::var_os("WHEELTANI_GB6_HOLD_BUTTON").is_some_and(|v| v == "1"),
+             held: false,
+             last: (0, 0),
+             sock,
++            clicks,
++        }
++    }
++
++    /// Tells the manager that a left or right click has been passed on; it checks that the compositor saw it.
++    fn clicked(&self, action: &CoreAction) {
++        if let (
++            Some((s, path)),
++            CoreAction::ForwardMouseButton {
++                button: middle_scroll_core::MouseButton::Left | middle_scroll_core::MouseButton::Right,
++                pressed: false,
++            },
++        ) = (&self.clicks, action)
++        {
++            let _ = s.send_to(b"K", path);
+         }
+     }
+ 
+diff --git a/crates/middle-scroll-linux/src/physical_mouse.rs b/crates/middle-scroll-linux/src/physical_mouse.rs
+index db03832..325a5f2 100644
+--- a/crates/middle-scroll-linux/src/physical_mouse.rs
++++ b/crates/middle-scroll-linux/src/physical_mouse.rs
+@@ -2,6 +2,7 @@ use std::os::fd::{AsFd, BorrowedFd};
+ use std::path::{Path, PathBuf};
+ 
+ use evdev::Device;
++use nix::poll::{PollFd, PollFlags, PollTimeout};
+ 
+ use crate::errors::DaemonError;
+ 
+@@ -50,6 +51,45 @@ impl PhysicalMouse {
+         Ok(())
+     }
+ 
++    pub const fn is_grabbed(&self) -> bool {
++        self.grabbed
++    }
++
++    /// Whether a button of this mouse is physically down right now.
++    fn any_button_down(&self) -> bool {
++        self.device
++            .get_key_state()
++            .is_ok_and(|keys| keys.iter().next().is_some())
++    }
++
++    fn readable(&self) -> bool {
++        let mut fds = [PollFd::new(self.device.as_fd(), PollFlags::POLLIN)];
++        nix::poll::poll(&mut fds, PollTimeout::ZERO).is_ok_and(|n| n > 0)
++    }
++
++    /// Grabs the mouse only while all its buttons are up (gb6-grab.patch).
++    ///
++    /// Everybody else stops getting events the moment the grab is taken. If a button is down then, the compositor
++    /// has seen the press and never sees the release: it keeps the button held, and no click gets through any more
++    /// until the grab ends. Returns whether the mouse is grabbed; if not, call again after its next event.
++    pub fn grab_when_released(&mut self) -> Result<bool, DaemonError> {
++        if self.grabbed {
++            return Ok(true);
++        }
++        if self.any_button_down() {
++            return Ok(false);
++        }
++        self.grab()?;
++        if self.any_button_down() {
++            // Pressed between the check and the grab: the release belongs to whoever saw the press.
++            self.ungrab();
++            return Ok(false);
++        }
++        // What was queued before the grab has already reached the compositor.
++        while self.readable() && self.device.fetch_events().is_ok_and(|ev| ev.count() > 0) {}
++        Ok(true)
++    }
++
+     pub fn ungrab(&mut self) {
+         if !self.grabbed {
+             return;

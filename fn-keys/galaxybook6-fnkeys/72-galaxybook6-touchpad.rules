@@ -1,0 +1,3 @@
+# galaxybook6-fnkeys: the touchpad is off (Fn+F5) and has appeared again (sleep, driver restart): keep it off.
+# The flag is in /run, so after a reboot the touchpad is on.
+ACTION=="add", SUBSYSTEM=="input", KERNEL=="input*", KERNELS=="i2c-IMG4100:00", TEST=="/run/galaxybook6-touchpad-off", ATTR{inhibited}="1"

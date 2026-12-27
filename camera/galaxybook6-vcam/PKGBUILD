@@ -1,0 +1,30 @@
+# On-demand virtual V4L2 camera for the Galaxy Book6
+# (SC200PC via libcamera/PipeWire -> v4l2-relayd -> in-kernel v4l2loopback).
+pkgname=galaxybook6-vcam
+pkgver=1.8
+pkgrel=1
+pkgdesc="On-demand virtual V4L2 camera 'Galaxy Book Camera' for V4L2-only apps"
+arch=('any')
+license=('MIT')
+depends=('python' 'v4l2-relayd' 'galaxybook6-camera-dkms' 'pipewire' 'wireplumber' 'gst-plugin-pipewire' 'gst-plugins-good' 'gst-plugins-bad' 'frei0r-plugins' 'mesa')
+source=('galaxybook6-vcam-modprobe.conf' 'galaxybook6-vcam-modules-load.conf'
+        '50-galaxybook6-camera-softisp.conf' '50-galaxybook6-camera-environment.conf' '51-galaxybook6-vcam-hide.conf'
+        'galaxybook6-vcam.service' 'README' 'galaxybook6-vcam-relay'
+        'galaxybook6-camera-slot' 'galaxybook6-camera-slot.service' '52-galaxybook6-usb-camera-first.conf')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+
+package() {
+  install -Dm644 galaxybook6-vcam-modprobe.conf     "$pkgdir/usr/lib/modprobe.d/galaxybook6-vcam.conf"
+  install -Dm644 galaxybook6-vcam-modules-load.conf "$pkgdir/usr/lib/modules-load.d/galaxybook6-vcam.conf"
+  install -Dm644 50-galaxybook6-camera-softisp.conf "$pkgdir/usr/lib/systemd/user/wireplumber.service.d/50-galaxybook6-camera-softisp.conf"
+  install -Dm644 50-galaxybook6-camera-environment.conf "$pkgdir/usr/lib/environment.d/50-galaxybook6-camera.conf"
+  install -Dm644 51-galaxybook6-vcam-hide.conf      "$pkgdir/usr/share/wireplumber/wireplumber.conf.d/51-galaxybook6-vcam-hide.conf"
+  install -Dm644 galaxybook6-vcam.service           "$pkgdir/usr/lib/systemd/user/galaxybook6-vcam.service"
+  install -Dm755 galaxybook6-vcam-relay            "$pkgdir/usr/lib/galaxybook6-vcam/galaxybook6-vcam-relay"
+  install -Dm755 galaxybook6-camera-slot           "$pkgdir/usr/lib/galaxybook6-vcam/galaxybook6-camera-slot"
+  install -Dm644 galaxybook6-camera-slot.service   "$pkgdir/usr/lib/systemd/system/galaxybook6-camera-slot.service"
+  install -dm755 "$pkgdir/usr/lib/systemd/system/multi-user.target.wants"
+  ln -s ../galaxybook6-camera-slot.service "$pkgdir/usr/lib/systemd/system/multi-user.target.wants/"
+  install -Dm644 52-galaxybook6-usb-camera-first.conf "$pkgdir/usr/share/wireplumber/wireplumber.conf.d/52-galaxybook6-usb-camera-first.conf"
+  install -Dm644 README                             "$pkgdir/usr/share/doc/galaxybook6-vcam/README"
+}

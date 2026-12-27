@@ -1,0 +1,27 @@
+# Sensor firmware (Intel ISH) for the Galaxy Book6 Ultra, taken from the Samsung driver "Motion sensor driver" 5.8.58.0
+# that YOU download from Samsung. The firmware is proprietary: build for yourself, do not share the package.
+# File name: ish_ptl_<crc32 sys_vendor>_<crc32 product_name>_<crc32 product_sku>.bin (request_ish_firmware() in
+# drivers/hid/intel-ish-hid/ishtp/loader.c), computed here from the DMI data of this laptop. No kernel parameter is
+# needed and no file of linux-firmware is replaced. The kernel loads the file at every boot, nothing is flashed.
+pkgname=galaxybook6-ish-firmware
+pkgver=5.8.1.7782
+pkgrel=2
+pkgdesc="Samsung OEM Intel ISH firmware for Galaxy Book6 Ultra (ambient light sensor), from your own copy of the driver"
+arch=(any)
+license=(LicenseRef-proprietary)
+makedepends=(python)
+options=(!strip)
+source=(BASW-A3934A1A_1063.ZIP)
+noextract=(BASW-A3934A1A_1063.ZIP)
+sha256sums=(687076f1c7f6916fae3fa0b4c2ce8a6174a13146df43ff58c70e27f8c61d7838)
+
+package() {
+  local name
+  name=$(python -c 'import zlib
+print("ish_ptl_" + "_".join("%08x" % zlib.crc32(open("/sys/class/dmi/id/" + n, "rb").read().rstrip(b"\n")) for n in ("sys_vendor", "product_name", "product_sku")) + ".bin")')
+  install -d "$pkgdir/usr/lib/firmware/intel/ish"
+  bsdtar -xOf "$srcdir/BASW-A3934A1A_1063.ZIP" \
+    'IshHeciExtensionTemplate/x64/FwImage/0004/PTL_ishS_SI_5.8.1.7782.bin' > "$pkgdir/usr/lib/firmware/intel/ish/$name"
+  chmod 644 "$pkgdir/usr/lib/firmware/intel/ish/$name"
+  [ "$(stat -c %s "$pkgdir/usr/lib/firmware/intel/ish/$name")" = 461312 ]
+}

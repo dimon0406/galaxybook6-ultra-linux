@@ -1,0 +1,94 @@
+# Based on the Arch Linux package noctalia:
+# Maintainer: Peter Jung <ptr1337@archlinux.org>
+# Maintainer: Robin Candau <antiz@archlinux.org>
+# Contributor: Noctalia Team <team@noctalia.dev>
+
+pkgname=noctalia-galaxybook6
+_pkgname=noctalia
+pkgver=5.8.0
+pkgrel=18
+pkgdesc='Noctalia with Galaxy Book patches (workspace overview, Commands tab, lock and power button fixes)'
+arch=('x86_64')
+url='https://github.com/noctalia-dev/noctalia'
+license=('MIT')
+depends=(
+	'bash'
+	'cairo'
+	'curl'
+	'fontconfig'
+	'freetype2'
+	'git'
+	'glib2'
+	'glibc'
+	'harfbuzz'
+	'hicolor-icon-theme'
+	'jemalloc'
+	'libdrm'
+	'libgcc'
+	'libglvnd'
+	'libical'
+	'libjxl'
+	'libpipewire'
+	'libqalculate'
+	'librsvg'
+	'libsecret'
+	'libsndfile'
+	'libsodium'
+	'libstdc++'
+	'libwebp'
+	'libwireplumber'
+	'libxkbcommon'
+	'libxml2'
+	'md4c'
+	'mesa'
+	'pam'
+	'polkit'
+	'pango'
+	'sdbus-cpp'
+	'tomlplusplus'
+	'wayland'
+)
+provides=("noctalia=${pkgver}")
+conflicts=('noctalia')
+options=('!debug')
+makedepends=(
+	'meson'
+	'nlohmann-json'
+	'stb'
+	'wayland-protocols'
+)
+optdepends=(
+	"ddcutil: monitor brightness control"
+	"power-profiles-daemon: power profile management"
+	"upower: battery and power device integration"
+)
+source=("${_pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('94f50753f26c9ff382b09e9c9e63389a090bc547611e370e9d35a7bb5c3af0fc')
+
+prepare() {
+	cd "${_pkgname}-${pkgver}"
+	for p in "${startdir}"/patches/*.patch; do
+		echo "  patch: ${p##*/}"
+		patch -Np1 -i "$p"
+	done
+}
+
+build() {
+	arch-meson "${_pkgname}-${pkgver}" build -Dtests=disabled
+	meson compile -C build
+
+	for shell in bash fish zsh; do
+		"./build/${_pkgname}" completions "${shell}" > "${shell}-completion"
+	done
+}
+
+package() {
+	meson install -C build --no-rebuild --destdir "${pkgdir}"
+
+	install -Dm 644 bash-completion "${pkgdir}/usr/share/bash-completion/completions/${_pkgname}"
+	install -Dm 644 fish-completion "${pkgdir}/usr/share/fish/vendor_completions.d/${_pkgname}.fish"
+	install -Dm 644 zsh-completion "${pkgdir}/usr/share/zsh/site-functions/_${_pkgname}"
+
+	install -Dm 644 "${_pkgname}-${pkgver}/LICENSE" "${pkgdir}/usr/share/licenses/${_pkgname}/LICENSE"
+	install -Dm 644 "${_pkgname}-${pkgver}/README.md" "${pkgdir}/usr/share/doc/${_pkgname}/README.md"
+}

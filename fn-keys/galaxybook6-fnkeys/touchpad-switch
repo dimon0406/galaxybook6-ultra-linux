@@ -1,0 +1,32 @@
+#!/bin/sh
+# The privileged part of galaxybook6-fnkey touchpad: switch the BUILT-IN touchpad off or on (Fn+F5).
+# Started through pkexec (org.galaxybook6.fnkeys.touchpad). The kernel stops delivering its events: no cursor, clicks,
+# scrolling or gestures. Mice, pens, the touch screen and virtual devices are left alone. While the flag in /run exists,
+# a udev rule keeps a touchpad that appears again off; after a reboot there is no flag and the touchpad is on.
+#
+# reapply: after sleep (system-sleep/galaxybook6-touchpad). On wake-up hid-multitouch always switches the surface and
+# buttons on, even for a touchpad that is off: no events, but the haptic motor answers a press. The driver switches them
+# off itself when the last of the two touchpad devices is closed, and the kernel ignores writing inhibited=1 again. So the
+# second device, "Mouse", is switched on for a moment and off again; "Touchpad" stays off, so the cursor cannot jump.
+set -eu
+PATH=/usr/bin
+FLAG=/run/galaxybook6-touchpad-off
+case ${1:-} in on|off|reapply) ;; *) echo "touchpad-switch on|off|reapply" >&2; exit 2 ;; esac
+exec 9>/run/galaxybook6-touchpad.lock; flock 9
+[ "$1" != reapply ] || [ -e "$FLAG" ] || exit 0          # it was on: do nothing
+case $1 in on) rm -f "$FLAG"; v=0 ;; *) : > "$FLAG"; v=1 ;; esac
+n=0
+for t in /sys/devices/pci*/*/i2c_designware.*/i2c-*/i2c-*/*/input/input*; do
+    case $(cat "$t/name" 2>/dev/null) in *" Touchpad") ;; *) continue ;; esac
+    for i in "${t%/*}"/input*; do echo $v > "$i/inhibited"; done     # and its second device, "Mouse"
+    n=1
+    [ "$1" = reapply ] || continue
+    for i in "${t%/*}"/input*; do
+        [ "$i" != "$t" ] || continue
+        for e in "$i"/event*; do exec 3< "/dev/input/${e##*/}"; done  # opened at least by us: otherwise switching on does not reach the driver
+        echo 0 > "$i/inhibited"; echo 1 > "$i/inhibited"; exec 3<&-
+        echo "touchpad surface switched off again after wake-up"
+        break
+    done
+done
+[ $n = 1 ] || { [ "$1" = reapply ] || rm -f "$FLAG"; echo "built-in touchpad not found" >&2; exit 1; }

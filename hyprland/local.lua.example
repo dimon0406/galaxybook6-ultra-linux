@@ -1,0 +1,47 @@
+-- Your own settings for the Galaxy Book Hyprland files. install.sh copies this file once to
+--   ~/.config/hypr/galaxybook6/local.lua
+-- and never overwrites it. Hyprland reads it again when it is saved. Every line is optional: what is commented out
+-- stays at its default.
+return {
+    ---------------- External monitors, from left to right, at most three
+    -- desc: the beginning of the "description" line of `hyprctl monitors`. The model is matched, not the port,
+    -- because DP-1 and DP-2 may swap places on a dock.
+    -- The first one gets workspaces 1-5, the second 6-10, the third 11-15; the laptop screen then has 16-20.
+    -- On the keys they are always Super+1...5 of the monitor under the cursor.
+    -- All other keys are passed to hl.monitor() as they are (mode, position, scale, bitdepth, cm, vrr...).
+    monitors = {
+        -- { desc = "Dell Inc. DELL U2723QE", mode = "3840x2160@60", position = "0x0", scale = 1.5 },
+        -- { desc = "LG Electronics LG ULTRAGEAR", mode = "preferred", position = "auto", scale = 1 },
+    },
+
+    ---------------- The laptop screen. If you have ~/.config/hypr/monitors.lua (written by a monitor tool), that file wins.
+    -- laptop = { output = "eDP-1", mode = "2880x1800@120", position = "auto", scale = 1.6666666, vrr = 1 },
+
+    ---------------- Keyboard. Without this block the layout of your Hyprland config stays.
+    layouts = {
+        -- internal = "us,ru",                     -- layouts of the built-in keyboard
+        -- external = "gb,ru",                     -- while a USB keyboard is connected (optional)
+        -- options  = "grp:alt_shift_toggle",
+        -- ignore   = { ["1234:abcd"] = true },    -- USB ids that are not a real keyboard (some mouse receivers)
+    },
+    -- To switch between internal and external while running, also put the first layouts into
+    -- ~/.config/galaxybook6-tray.json: "layout_internal": "us", "layout_external": "gb" (needs galaxy-book-menu).
+
+    ---------------- Touchpad
+    -- touchpad = { natural_scroll = true, scroll_factor = 0.5, tap_to_click = false, clickfinger_behavior = true },
+
+    ---------------- Mice and other devices: names from `hyprctl devices`. With the autoscroll package an external
+    -- mouse arrives as "wayland-wheeltani-virtual-mouse".
+    devices = {
+        -- { name = "wayland-wheeltani-virtual-mouse", accel_profile = "flat", sensitivity = 0 },
+    },
+
+    ---------------- Cursor theme
+    -- cursor = { theme = "Bibata-Modern-Ice", size = 24 },
+
+    ---------------- Ctrl+Shift+Esc: a task manager of your choice (its window is shown if it is already open)
+    -- task_manager = { cmd = "missioncenter", class = "io.missioncenter.MissionCenter" },
+
+    ---------------- Hyprland runs on the Intel graphics only, so that the NVIDIA card can sleep. false: let Hyprland choose.
+    -- gpu = "pci-0000:00:02.0",
+}

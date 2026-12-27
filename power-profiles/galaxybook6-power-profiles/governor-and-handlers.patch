@@ -1,0 +1,436 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 23:23:06 +0300
+Subject: [PATCH] Governor and platform profile handlers follow the profile
+
+intel_pstate: use the "performance" governor in the performance profile. The
+kernel refuses other energy preferences while it is active, so the order of the
+two writes matters, and a program that changes the governor from outside breaks
+the next switch.
+
+platform_profile: with several handlers bring each of them to the wanted profile,
+also after sleep and after plugging or unplugging the charger. Reading back the
+"balanced" that emulates power-saver is no longer taken for a switch.
+
+The profile that the user chose is written with fsync at once and is the only one
+that is stored: neither a switch by the firmware nor a hold replaces it, and
+after a restart a hold gives it back. It returns after sleep. Every switch is logged.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+--- a/src/power-profiles-daemon.c
++++ b/src/power-profiles-daemon.c
+@@ -437,6 +437,8 @@
+ save_configuration (PpdApp *data)
+ {
+   g_autoptr(GError) error = NULL;
++  g_autofree char *contents = NULL;
++  gsize length;
+ 
+   if (PPD_IS_DRIVER_CPU (data->cpu_driver)) {
+     g_key_file_set_string (data->config, "State", "CpuDriver",
+@@ -448,8 +450,10 @@
+                            ppd_driver_get_driver_name (PPD_DRIVER (data->platform_driver)));
+   }
+ 
++  /* The choice of the user, not a profile that a program holds or that the
++   * firmware switched to by itself */
+   g_key_file_set_string (data->config, "State", "Profile",
+-                         ppd_profile_to_str (data->active_profile));
++                         ppd_profile_to_str (data->selected_profile));
+ 
+   for (guint i = 0; i < data->actions->len; i++) {
+     PpdAction *action = g_ptr_array_index (data->actions, i);
+@@ -460,7 +464,12 @@
+ 
+   g_key_file_set_boolean (data->config, "State", "battery_aware", data->battery_support);
+ 
+-  if (!g_key_file_save_to_file (data->config, data->config_path, &error))
++  /* On the disk before we return: the computer may lose power right after the
++   * switch. Both the file and its directory are synced, also the first time. */
++  contents = g_key_file_to_data (data->config, &length, NULL);
++  if (!g_file_set_contents_full (data->config_path, contents, length,
++                                 G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_DURABLE,
++                                 0644, &error))
+     g_warning ("Could not save configuration file '%s': %s", data->config_path, error->message);
+ }
+ 
+@@ -505,6 +514,7 @@
+ 
+   g_debug ("Applying profile '%s' from configuration file", profile_str);
+   data->active_profile = profile;
++  data->selected_profile = profile;
+   return TRUE;
+ }
+ 
+@@ -602,9 +612,15 @@
+ 
+   data->active_profile = target_profile;
+ 
+-  if (reason == PPD_PROFILE_ACTIVATION_REASON_USER ||
+-      reason == PPD_PROFILE_ACTIVATION_REASON_INTERNAL)
++  if (reason == PPD_PROFILE_ACTIVATION_REASON_USER) {
++    data->selected_profile = target_profile;
+     save_configuration (data);
++  }
++
++  g_message ("Profile %s (%s), chosen by the user: %s",
++             ppd_profile_to_str (target_profile),
++             ppd_profile_activation_reason_to_str (reason),
++             ppd_profile_to_str (data->selected_profile));
+ 
+   return TRUE;
+ }
+@@ -679,8 +695,14 @@
+     return FALSE;
+   }
+ 
+-  if (target_profile == data->active_profile)
++  if (target_profile == data->active_profile) {
++    /* A program may hold this very profile: remember the choice all the same */
++    if (target_profile != data->selected_profile) {
++      data->selected_profile = target_profile;
++      save_configuration (data);
++    }
+     return TRUE;
++  }
+ 
+   g_debug ("Transitioning active profile from '%s' to '%s' by user request",
+            ppd_profile_to_str (data->active_profile), profile);
+@@ -693,7 +715,6 @@
+ 
+   if (!activate_target_profile (data, target_profile, PPD_PROFILE_ACTIVATION_REASON_USER, error))
+     return FALSE;
+-  data->selected_profile = target_profile;
+   send_dbus_event (data, mask);
+ 
+   return TRUE;
+@@ -1460,6 +1481,18 @@
+                  error->message);
+     }
+   }
++
++  /* The firmware may have left the chosen profile during sleep */
++  if (!start &&
++      g_hash_table_size (data->profile_holds) == 0 &&
++      data->active_profile != data->selected_profile) {
++    g_autoptr(GError) error = NULL;
++
++    if (activate_target_profile (data, data->selected_profile, PPD_PROFILE_ACTIVATION_REASON_RESUME, &error))
++      send_dbus_event (data, PROP_ACTIVE_PROFILE);
++    else
++      g_warning ("Failed to return to the chosen profile: %s", error->message);
++  }
+ }
+ 
+ static gboolean
+--- a/src/ppd-driver-intel-pstate.c
++++ b/src/ppd-driver-intel-pstate.c
+@@ -17,6 +17,7 @@
+ #define CPU_DIR "/sys/devices/system/cpu/"
+ #define CPUFREQ_POLICY_DIR "/sys/devices/system/cpu/cpufreq/"
+ #define DEFAULT_CPU_FREQ_SCALING_GOV "powersave"
++#define PERFORMANCE_CPU_FREQ_SCALING_GOV "performance"
+ #define PSTATE_STATUS_PATH "/sys/devices/system/cpu/intel_pstate/status"
+ #define NO_TURBO_PATH "/sys/devices/system/cpu/intel_pstate/no_turbo"
+ #define TURBO_PCT_PATH "/sys/devices/system/cpu/intel_pstate/turbo_pct"
+@@ -31,6 +32,7 @@
+ 
+   PpdProfile activated_profile;
+   GPtrArray *epp_devices; /* Array of paths */
++  GPtrArray *gov_devices; /* Array of paths, same order as epp_devices */
+   GPtrArray *epb_devices; /* Array of paths */
+   GFileMonitor *no_turbo_mon;
+   char *no_turbo_path;
+@@ -241,7 +243,11 @@
+     if (!pstate->epp_devices)
+       pstate->epp_devices = g_ptr_array_new_with_free_func (g_free);
+ 
++    if (!pstate->gov_devices)
++      pstate->gov_devices = g_ptr_array_new_with_free_func (g_free);
++
+     g_ptr_array_add (pstate->epp_devices, g_steal_pointer (&path));
++    g_ptr_array_add (pstate->gov_devices, g_steal_pointer (&gov_path));
+   }
+ 
+   if (pstate->epp_devices && pstate->epp_devices->len)
+@@ -342,8 +348,19 @@
+   if (pstate->epp_devices) {
+     const char *epp_pref = profile_to_epp_pref (profile, pstate->on_battery);
+ 
++    /* With the "performance" governor the kernel refuses (EBUSY) every
++     * preference but "performance": leave that governor before writing the
++     * preference, and enter it only afterwards. */
++    if (profile != PPD_PROFILE_PERFORMANCE &&
++        !ppd_utils_write_files (pstate->gov_devices, DEFAULT_CPU_FREQ_SCALING_GOV, error))
++      return FALSE;
++
+     if (!ppd_utils_write_files (pstate->epp_devices, epp_pref, error))
+       return FALSE;
++
++    if (profile == PPD_PROFILE_PERFORMANCE &&
++        !ppd_utils_write_files (pstate->gov_devices, PERFORMANCE_CPU_FREQ_SCALING_GOV, error))
++      return FALSE;
+   }
+ 
+   if (pstate->epb_devices) {
+@@ -399,6 +416,7 @@
+   driver = PPD_DRIVER_INTEL_PSTATE (object);
+ 
+   g_clear_pointer (&driver->epp_devices, g_ptr_array_unref);
++  g_clear_pointer (&driver->gov_devices, g_ptr_array_unref);
+   g_clear_pointer (&driver->epb_devices, g_ptr_array_unref);
+   g_clear_pointer (&driver->no_turbo_path, g_free);
+   g_clear_object (&driver->no_turbo_mon);
+--- a/src/ppd-driver-platform-profile.c
++++ b/src/ppd-driver-platform-profile.c
+@@ -18,6 +18,7 @@
+ #define LAPMODE_SYSFS_NAME "dytc_lapmode"
+ #define ACPI_PLATFORM_PROFILE_PATH "/sys/firmware/acpi/platform_profile"
+ #define ACPI_PLATFORM_PROFILE_CHOICES_PATH "/sys/firmware/acpi/platform_profile_choices"
++#define PLATFORM_PROFILE_CLASS_PATH "/sys/class/platform-profile"
+ 
+ struct _PpdDriverPlatformProfile
+ {
+@@ -179,12 +180,72 @@
+                 NULL);
+ }
+ 
++/* A computer can have several platform profile handlers (the firmware of the
++ * vendor, the power slider of the SoC). /sys/firmware/acpi/platform_profile
++ * offers only the choices they have in common, so a "quiet" that one of them
++ * lacks cannot be reached there, and the file reads "custom" when they differ.
++ * Bring every handler to the wanted profile; write only what is different. */
++static void
++sync_platform_profile_handlers (PpdDriverPlatformProfile *self,
++                                PpdProfile                profile)
++{
++  g_autoptr(GDir) dir = NULL;
++  g_autofree char *class_dir = NULL;
++  const char *dirname;
++
++  if (profile == PPD_PROFILE_UNSET ||
++      (profile == PPD_PROFILE_POWER_SAVER && self->has_low_power))
++    return;
++
++  class_dir = ppd_utils_get_sysfs_path (PLATFORM_PROFILE_CLASS_PATH);
++  dir = g_dir_open (class_dir, 0, NULL);
++  if (!dir)
++    return;
++
++  while ((dirname = g_dir_read_name (dir)) != NULL) {
++    g_autofree char *profile_path = g_build_filename (class_dir, dirname, "profile", NULL);
++    g_autofree char *choices_path = g_build_filename (class_dir, dirname, "choices", NULL);
++    g_autofree char *current = NULL;
++    g_autofree char *choices_str = NULL;
++    g_auto(GStrv) choices = NULL;
++    g_autoptr(GError) error = NULL;
++    const char *wanted = "balanced";
++
++    if (!g_file_get_contents (profile_path, &current, NULL, NULL) ||
++        !g_file_get_contents (choices_path, &choices_str, NULL, NULL))
++      continue;
++
++    choices = g_strsplit_set (choices_str, " \n", -1);
++    if (profile == PPD_PROFILE_PERFORMANCE)
++      wanted = "performance";
++    else if (profile == PPD_PROFILE_POWER_SAVER &&
++             g_strv_contains ((const char * const*) choices, "quiet"))
++      wanted = "quiet";
++
++    if (g_str_equal (g_strchomp (current), wanted) ||
++        !g_strv_contains ((const char * const*) choices, wanted))
++      continue;
++
++    if (!ppd_utils_write (profile_path, wanted, &error))
++      g_warning ("Could not set platform profile handler %s to '%s': %s",
++                 dirname, wanted, error->message);
++  }
++}
++
+ static void
+ update_acpi_platform_profile_state (PpdDriverPlatformProfile *self)
+ {
+   PpdProfile new_profile;
+ 
+   new_profile = read_platform_profile ();
++
++  /* Without a "low-power" choice power-saver is emulated with "balanced":
++   * reading that back is our own change, not a switch to another profile. */
++  if (new_profile == PPD_PROFILE_BALANCED &&
++      self->acpi_platform_profile == PPD_PROFILE_POWER_SAVER &&
++      !self->has_low_power)
++    return;
++
+   if (new_profile == PPD_PROFILE_UNSET ||
+       new_profile == self->acpi_platform_profile)
+     return;
+@@ -246,6 +307,7 @@
+   if (self->acpi_platform_profile == profile) {
+     g_debug ("Can't switch to %s mode, already there",
+              ppd_profile_to_str (profile));
++    sync_platform_profile_handlers (self, profile);
+     return TRUE;
+   }
+ 
+@@ -254,6 +316,8 @@
+     g_debug ("Not switching to platform_profile %s, emulating for %s, already there",
+              platform_profile_value,
+              ppd_profile_to_str (profile));
++    self->acpi_platform_profile = profile;
++    sync_platform_profile_handlers (self, profile);
+     return TRUE;
+   }
+ 
+@@ -271,6 +335,32 @@
+ 
+   g_debug ("Successfully switched to profile %s", ppd_profile_to_str (profile));
+   self->acpi_platform_profile = profile;
++  sync_platform_profile_handlers (self, profile);
++  return TRUE;
++}
++
++static gboolean
++ppd_driver_platform_profile_prepare_for_sleep (PpdDriver  *driver,
++                                               gboolean    start,
++                                               GError    **error)
++{
++  PpdDriverPlatformProfile *self = PPD_DRIVER_PLATFORM_PROFILE (driver);
++
++  /* The firmware may have forgotten its profile during sleep */
++  if (!start)
++    sync_platform_profile_handlers (self, self->acpi_platform_profile);
++
++  return TRUE;
++}
++
++static gboolean
++ppd_driver_platform_profile_power_changed (PpdDriver              *driver,
++                                           PpdPowerChangedReason   reason,
++                                           GError                **error)
++{
++  PpdDriverPlatformProfile *self = PPD_DRIVER_PLATFORM_PROFILE (driver);
++
++  sync_platform_profile_handlers (self, self->acpi_platform_profile);
+   return TRUE;
+ }
+ 
+@@ -373,6 +463,8 @@
+   driver_class = PPD_DRIVER_CLASS (klass);
+   driver_class->probe = ppd_driver_platform_profile_probe;
+   driver_class->activate_profile = ppd_driver_platform_profile_activate_profile;
++  driver_class->prepare_to_sleep = ppd_driver_platform_profile_prepare_for_sleep;
++  driver_class->power_changed = ppd_driver_platform_profile_power_changed;
+ }
+ 
+ static void
+--- a/tests/integration_test.py
++++ b/tests/integration_test.py
+@@ -745,6 +745,104 @@
+         self.assertEqual(profiles[0]["CpuDriver"], "intel_pstate")
+         self.assertEqual(profiles[0]["PlatformDriver"], "platform_profile")
+ 
++    def test_intel_pstate_governor_and_handlers(self):
++        """Governor follows the profile; every platform profile handler too"""
++        root = self.testbed.get_root_dir()
++        policy = os.path.join(root, "sys/devices/system/cpu/cpufreq/policy0/")
++        pstate = os.path.join(root, "sys/devices/system/cpu/intel_pstate/")
++        acpi = os.path.join(root, "sys/firmware/acpi/")
++        vendor = os.path.join(root, "sys/class/platform-profile/platform-profile-0/")
++        slider = os.path.join(root, "sys/class/platform-profile/platform-profile-1/")
++        for d in (policy, pstate, acpi, vendor, slider):
++            os.makedirs(d)
++        gov = os.path.join(policy, "scaling_governor")
++        epp = os.path.join(policy, "energy_performance_preference")
++        for path, text in (
++            (gov, "performance"),
++            (epp, "performance"),
++            (pstate + "no_turbo", "0"),
++            (pstate + "turbo_pct", "1"),
++            (pstate + "status", "active"),
++            (acpi + "platform_profile", "performance"),
++            (acpi + "platform_profile_choices", "balanced performance"),
++            (vendor + "choices", "quiet balanced performance"),
++            (vendor + "profile", "performance"),
++            (slider + "choices", "low-power balanced performance"),
++            (slider + "profile", "performance"),
++        ):
++            self.write_file_contents(path, text + "\n")
++
++        self.start_daemon()
++        expected = {
++            "performance": ("performance", "performance", "performance", "performance"),
++            "balanced": ("powersave", "balance_performance", "balanced", "balanced"),
++            "power-saver": ("powersave", "power", "quiet", "balanced"),
++        }
++
++        def check(profile):
++            files = (gov, epp, vendor + "profile", slider + "profile")
++            for path, text in zip(files, expected[profile]):
++                self.assert_file_eventually_contains(path, text)
++            time.sleep(0.5)
++            self.assertEqual(self.get_dbus_property("ActiveProfile"), profile)
++
++        # every transition, in both directions
++        for profile in (
++            "performance",
++            "power-saver",
++            "balanced",
++            "performance",
++            "balanced",
++            "power-saver",
++            "performance",
++        ):
++            self.set_dbus_property("ActiveProfile", GLib.Variant.new_string(profile))
++            check(profile)
++
++        # the profile survives a restart of the daemon
++        self.stop_daemon()
++        self.start_daemon()
++        check("performance")
++
++        # a switch by the firmware is shown, but it is not the choice of the user
++        conf = os.path.join(root, "ppd_test_conf.ini")
++        self.write_file_contents(acpi + "platform_profile", "balanced\n")
++        self.assert_eventually(
++            lambda: self.get_dbus_property("ActiveProfile") == "balanced"
++        )
++        self.assert_eventually(
++            lambda: "Profile=performance\n" in self.read_file_contents(conf).decode()
++        )
++        self.stop_daemon()
++        self.start_daemon()
++        check("performance")
++
++        # after a restart a hold gives back the stored profile, not "balanced"
++        cookie = self.call_dbus_method(
++            "HoldProfile", GLib.Variant("(sss)", ("performance", "test", "test"))
++        )
++        self.call_dbus_method("ReleaseProfile", GLib.Variant("(u)", cookie))
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "performance")
++
++        # choosing the profile that a program holds is a choice too
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("balanced"))
++        self.assert_eventually(
++            lambda: "Profile=balanced\n" in self.read_file_contents(conf).decode()
++        )
++        cookie = self.call_dbus_method(
++            "HoldProfile", GLib.Variant("(sss)", ("performance", "test", "test"))
++        )
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "performance")
++        self.assert_eventually(
++            lambda: "Profile=balanced\n" in self.read_file_contents(conf).decode()
++        )
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
++        self.assert_eventually(
++            lambda: "Profile=performance\n" in self.read_file_contents(conf).decode()
++        )
++        self.call_dbus_method("ReleaseProfile", GLib.Variant("(u)", cookie))
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "performance")
++
+     def test_intel_pstate_balance(self):
+         """Intel P-State driver (balance)"""
+ 
+-- 
+

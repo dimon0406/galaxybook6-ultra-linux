@@ -1,0 +1,22 @@
+#!/bin/bash
+# Warn loudly when an installed kernel has no SC200PC camera modules,
+# instead of leaving the camera to vanish silently after a kernel update.
+SUPPORTED="@SUPPORTED@"   # kernel series with a bundled ipu-bridge.c
+rc=0
+for vmlinuz in /usr/lib/modules/*/vmlinuz; do
+    [[ -e $vmlinuz ]] || continue
+    kdir=${vmlinuz%/vmlinuz}; kver=${kdir##*/}
+    kmm=$(sed -E 's/^([0-9]+\.[0-9]+).*/\1/' <<<"$kver")
+    if [[ " $SUPPORTED " != *" $kmm "* ]]; then
+        echo "==> WARNING: camera: kernel $kver (series $kmm) is NOT supported by galaxybook6-camera-dkms"
+        echo "    (supported: $SUPPORTED). The camera will not work when booting this kernel."
+        echo "    Update the package: see "New kernel series" in camera/README.md"
+        rc=1
+    elif ! ls "$kdir"/updates/dkms/sc200pc.ko* "$kdir"/updates/dkms/ipu-bridge.ko* >/dev/null 2>&1; then
+        echo "==> WARNING: camera: modules for kernel $kver are missing (DKMS build failed?)."
+        echo "    Check: dkms status galaxybook6-camera; dkms install galaxybook6-camera/@DKMSVER@ -k $kver"
+        rc=1
+    fi
+done
+[[ $rc == 0 ]] && echo "    camera modules present for all installed kernels"
+exit 0

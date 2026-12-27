@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- Only mouse-replug (no arguments, announces the mice again) and only from the active session at this computer. -->
+<policyconfig>
+  <vendor>galaxybook6-autoscroll</vendor>
+  <action id="org.galaxybook6.autoscroll.mouse-replug">
+    <description>Release stuck mouse buttons</description>
+    <message>Authentication is required to release stuck mouse buttons</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/galaxybook6-autoscroll/mouse-replug</annotate>
+  </action>
+</policyconfig>

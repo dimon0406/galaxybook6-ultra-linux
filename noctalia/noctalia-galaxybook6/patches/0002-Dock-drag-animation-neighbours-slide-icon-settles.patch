@@ -1,0 +1,272 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:41:38 +0300
+Subject: [PATCH] Dock drag animation (neighbours slide, icon settles)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/shell/dock/dock.cpp        |  28 +++++++-
+ src/shell/dock/dock.h          |   1 +
+ src/shell/dock/dock_instance.h |   1 +
+ src/shell/dock/dock_items.cpp  | 113 ++++++++++++++++++++++++++++++++-
+ src/shell/dock/dock_items.h    |   7 ++
+ 5 files changed, 146 insertions(+), 4 deletions(-)
+
+diff --git a/src/shell/dock/dock.cpp b/src/shell/dock/dock.cpp
+index c9ee151..8379e5d 100644
+--- a/src/shell/dock/dock.cpp
++++ b/src/shell/dock/dock.cpp
+@@ -1007,11 +1007,33 @@ void Dock::endDrag(shell::dock::DockInstance& instance, bool commit) {
+   }
+ 
+   const auto& cfg = instance.config;
+-  if (wasActive) {
+-    shell::dock::clearDragVisuals(instance, cfg);
++  if (wasActive && !instance.dragSettling) {
++    // galaxybook6: the icon settles into its slot and the neighbours into theirs, then the usual logic.
++    const bool reorder = commit && sourceIndex != targetIndex && sourceIndex < cfg.pinned.size();
++    std::size_t finalIndex = sourceIndex;
++    if (reorder) {
++      finalIndex = std::min(targetIndex, cfg.pinned.size());
++      if (finalIndex > sourceIndex) {
++        --finalIndex;
++      }
++    }
++    auto* inst = &instance;
++    shell::dock::settleDrag(instance, cfg, sourceIndex, finalIndex, [this, inst, reorder, sourceIndex, targetIndex] {
++      finishDrag(*inst, reorder, sourceIndex, targetIndex);
++    });
++    return;
++  }
++  finishDrag(instance, commit && wasActive, sourceIndex, targetIndex);
++}
++
++void Dock::finishDrag(shell::dock::DockInstance& instance, bool commit, std::size_t sourceIndex, std::size_t targetIndex) {
++  if (m_config == nullptr) {
++    return;
+   }
++  const auto& cfg = instance.config;
++  shell::dock::clearDragVisuals(instance, cfg);
+ 
+-  if (!commit || !wasActive || sourceIndex == targetIndex || sourceIndex >= cfg.pinned.size()) {
++  if (!commit || sourceIndex == targetIndex || sourceIndex >= cfg.pinned.size()) {
+     if (instance.surface != nullptr) {
+       instance.surface->requestRedraw();
+     }
+diff --git a/src/shell/dock/dock.h b/src/shell/dock/dock.h
+index 719fe79..8e6bf4e 100644
+--- a/src/shell/dock/dock.h
++++ b/src/shell/dock/dock.h
+@@ -74,6 +74,7 @@ private:
+   void beginDrag(shell::dock::DockInstance& instance, std::size_t index, float mainPos);
+   void updateDrag(shell::dock::DockInstance& instance, float mainPos);
+   void endDrag(shell::dock::DockInstance& instance, bool commit);
++  void finishDrag(shell::dock::DockInstance& instance, bool commit, std::size_t sourceIndex, std::size_t targetIndex);
+   void reevaluateSmartAutoHide();
+ 
+   CompositorPlatform* m_platform = nullptr;
+diff --git a/src/shell/dock/dock_instance.h b/src/shell/dock/dock_instance.h
+index e69debe..737bd71 100644
+--- a/src/shell/dock/dock_instance.h
++++ b/src/shell/dock/dock_instance.h
+@@ -79,6 +79,7 @@ namespace shell::dock {
+     bool smartAutoHidePinnedVisible = false;
+     Signal<>::ScopedConnection paletteConn;
+     bool suppressItemClick = false; // set on press-release when a hold/drag consumed the gesture
++    bool dragSettling = false;      // galaxybook6: the settling animation after the release is running
+ 
+     // Drag-to-reorder state.
+     struct DragState {
+diff --git a/src/shell/dock/dock_items.cpp b/src/shell/dock/dock_items.cpp
+index 295909f..1df8516 100644
+--- a/src/shell/dock/dock_items.cpp
++++ b/src/shell/dock/dock_items.cpp
+@@ -778,7 +778,7 @@ namespace shell::dock {
+         auto& drag = instPtr->drag;
+         const auto& dockCfg = instPtr->config;
+         if (d.pressed) {
+-          if (!itemPinned) {
++          if (!itemPinned || instPtr->dragSettling) {
+             return;
+           }
+           resetDockItemDragState(*instPtr);
+@@ -1110,6 +1110,9 @@ namespace shell::dock {
+       applyDragVisuals(instance, cfg);
+       return false;
+     }
++    if (instance.dragSettling) {
++      return true; // galaxybook6: more frames: the magnifier goes on after the animation
++    }
+ 
+     const float lerpFactor = hoverZoomFrameLerp(deltaMs);
+     const DockEdge edge = cfg.position;
+@@ -1311,6 +1314,60 @@ namespace shell::dock {
+     return std::min(target, pinnedCount);
+   }
+ 
++  // galaxybook6: smooth icon shifts while dragging
++  constexpr float kDragShiftMs = 160.0F;
++  constexpr float kDragSettleMs = 200.0F;
++
++  void placeDragItem(DockItemView& item, bool vertical) {
++    if (item.area == nullptr) {
++      return;
++    }
++    const float totalMain = item.restMainPos + item.hoverMainOffset + item.dragMainOffset;
++    if (!vertical) {
++      item.area->setPosition(totalMain, item.restCrossPos);
++    } else {
++      item.area->setPosition(item.restCrossPos, totalMain);
++    }
++  }
++
++  void animateItemDragOffset(DockInstance& instance, std::size_t index, float target, bool vertical, float durationMs) {
++    if (index >= instance.items.size()) {
++      return;
++    }
++    auto& item = instance.items[index];
++    if (item.area == nullptr) {
++      return;
++    }
++    if (item.dragAnimId != 0) {
++      instance.animations.cancel(item.dragAnimId);
++      item.dragAnimId = 0;
++    }
++    item.dragTargetOffset = target;
++    if (std::abs(item.dragMainOffset - target) < 0.5F) {
++      item.dragMainOffset = target;
++      placeDragItem(item, vertical);
++      return;
++    }
++    DockInstance* inst = &instance;
++    InputArea* area = item.area;
++    item.dragAnimId = instance.animations.animate(
++        item.dragMainOffset, target, durationMs, Easing::EaseOutCubic,
++        [inst, index, area, vertical](float value) {
++          if (index >= inst->items.size() || inst->items[index].area != area) {
++            return;
++          }
++          inst->items[index].dragMainOffset = value;
++          placeDragItem(inst->items[index], vertical);
++        },
++        [inst, index, area] {
++          if (index < inst->items.size() && inst->items[index].area == area) {
++            inst->items[index].dragAnimId = 0;
++          }
++        },
++        area
++    );
++  }
++
+   void applyDragVisuals(DockInstance& instance, const DockConfig& cfg) {
+     if (!instance.drag.active || instance.items.empty()) {
+       return;
+@@ -1330,7 +1387,12 @@ namespace shell::dock {
+ 
+       float extraOffset = 0.0F;
+       if (i == source) {
++        if (item.dragAnimId != 0) {
++          instance.animations.cancel(item.dragAnimId);
++          item.dragAnimId = 0;
++        }
+         extraOffset = instance.drag.currentMain - instance.drag.startMain;
++        item.dragTargetOffset = extraOffset;
+         item.area->setZIndex(200);
+         Node* iconNode = item.iconNode;
+         if (iconNode != nullptr) {
+@@ -1349,6 +1411,13 @@ namespace shell::dock {
+         if (iconNode != nullptr) {
+           iconNode->setOpacity(item.visualOpacity >= 0.0F ? item.visualOpacity : 1.0F);
+         }
++        // galaxybook6: the neighbours move apart smoothly
++        if (std::abs(extraOffset - item.dragTargetOffset) > 0.01F || item.dragAnimId != 0) {
++          if (std::abs(extraOffset - item.dragTargetOffset) > 0.01F) {
++            animateItemDragOffset(instance, i, extraOffset, vertical, kDragShiftMs);
++          }
++          continue;
++        }
+       } else {
+         item.area->setZIndex(0);
+         Node* iconNode = item.iconNode;
+@@ -1367,13 +1436,55 @@ namespace shell::dock {
+     }
+   }
+ 
++  void settleDrag(
++      DockInstance& instance, const DockConfig& cfg, std::size_t source, std::size_t finalIndex,
++      std::function<void()> done
++  ) {
++    const bool vertical = shell::dock::isVerticalEdge(cfg.position);
++    const float cellMain = static_cast<float>(cfg.iconSize) + 2.0F * kCellPad;
++    const float pitch = cellMain + static_cast<float>(cfg.itemSpacing);
++    const std::size_t pinnedCount = std::min(cfg.pinned.size(), instance.items.size());
++    instance.dragSettling = true;
++    for (std::size_t i = 0; i < pinnedCount; ++i) {
++      float target = 0.0F;
++      if (i == source) {
++        target = (static_cast<float>(finalIndex) - static_cast<float>(source)) * pitch;
++      } else if (finalIndex > source && i > source && i <= finalIndex) {
++        target = -pitch;
++      } else if (finalIndex < source && i >= finalIndex && i < source) {
++        target = pitch;
++      }
++      animateItemDragOffset(instance, i, target, vertical, i == source ? kDragSettleMs : kDragShiftMs);
++    }
++    if (source < instance.items.size() && instance.items[source].iconNode != nullptr) {
++      const auto& item = instance.items[source];
++      item.iconNode->setOpacity(item.visualOpacity >= 0.0F ? item.visualOpacity : 1.0F);
++    }
++    // The timer lives in this dock's AnimationManager: if the dock goes away, so does the call.
++    DockInstance* inst = &instance;
++    instance.animations.animateTimer(
++        0.0F, 1.0F, kDragSettleMs + 10.0F, Easing::Linear, [](float) {},
++        [inst, done = std::move(done)] {
++          inst->dragSettling = false;
++          if (done) {
++            done();
++          }
++        }
++    );
++  }
++
+   void clearDragVisuals(DockInstance& instance, const DockConfig& cfg) {
+     const bool vertical = shell::dock::isVerticalEdge(cfg.position);
+     for (auto& item : instance.items) {
+       if (item.area == nullptr) {
+         continue;
+       }
++      if (item.dragAnimId != 0) {
++        instance.animations.cancel(item.dragAnimId);
++        item.dragAnimId = 0;
++      }
+       item.dragMainOffset = 0.0F;
++      item.dragTargetOffset = 0.0F;
+       item.isDragGhost = false;
+       item.area->setZIndex(0);
+       const float totalMain = item.restMainPos + item.hoverMainOffset;
+diff --git a/src/shell/dock/dock_items.h b/src/shell/dock/dock_items.h
+index 3a66a07..ab0f6aa 100644
+--- a/src/shell/dock/dock_items.h
++++ b/src/shell/dock/dock_items.h
+@@ -38,6 +38,8 @@ namespace shell::dock {
+     float restCrossPos = 0.0F;
+     float hoverMainOffset = 0.0F;
+     float dragMainOffset = 0.0F; // additional offset applied while dragging this item
++    float dragTargetOffset = 0.0F;       // galaxybook6: where dragMainOffset is animated to
++    AnimationManager::Id dragAnimId = 0; // galaxybook6: the shift animation while dragging
+     bool isDragGhost = false;    // drawn at reduced opacity as the placeholder slot
+     float visualScale = -1.0F;
+     float visualOpacity = -1.0F;
+@@ -86,6 +88,11 @@ namespace shell::dock {
+   void syncDockItemRestPositions(DockInstance& instance, const DockConfig& cfg);
+   void applyDragVisuals(DockInstance& instance, const DockConfig& cfg);
+   void clearDragVisuals(DockInstance& instance, const DockConfig& cfg);
++  // galaxybook6: after the release the icon settles into slot finalIndex and the neighbours into theirs; then done().
++  void settleDrag(
++      DockInstance& instance, const DockConfig& cfg, std::size_t source, std::size_t finalIndex,
++      std::function<void()> done
++  );
+   void dismissDockTooltip();
+   std::size_t computeDragTargetIndex(const DockInstance& instance, const DockConfig& cfg, float mainPos);
+ 

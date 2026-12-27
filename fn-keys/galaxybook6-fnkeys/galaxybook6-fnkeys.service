@@ -1,0 +1,15 @@
+[Unit]
+Description=Galaxy Book Fn+F10 (microphone) and Fn+F11 (camera) keys
+# A user service: starts after login, waits for nothing and does not delay booting.
+
+[Service]
+Type=exec
+ExecStartPre=-/usr/bin/galaxybook6-fnkey restore
+ExecStart=/usr/lib/galaxybook6-fnkeys/acpi-keyd
+Restart=on-failure
+RestartSec=5
+Nice=5
+MemoryMax=16M
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,96 @@
+--- a/crates/middle-scroll-linux/src/daemon.rs
++++ b/crates/middle-scroll-linux/src/daemon.rs
+@@ -709,6 +709,7 @@
+     gate: ForegroundGate,
+     hooks: Hooks,
+     output: Output,
++    gb6: Gb6,
+     slots: Vec<Slot>,
+ 
+     /// Index in `cfg.profiles` of the profile the engine runs with.
+@@ -758,6 +759,7 @@
+             gate,
+             hooks: Hooks::new(cfg.hooks.clone()),
+             output,
++            gb6: Gb6::from_env(),
+             slots,
+             active_profile: None,
+             tuned_keys: Vec::new(),
+@@ -1036,12 +1038,34 @@
+         for action in self.actions.drain(..) {
+             match action {
+                 CoreAction::Suppress => continue,
+-                CoreAction::EnterScrollMode => self.hooks.fire(HookEvent::Enter),
+-                CoreAction::ExitScrollMode => self.hooks.fire(HookEvent::Exit),
++                CoreAction::EnterScrollMode => {
++                    if self.gb6.hold_button {
++                        self.output.push_raw(InputEvent::new(EventType::KEY.0, KeyCode::BTN_TASK.0, 1));
++                        self.gb6.held = true;
++                    }
++                    self.gb6.send("B");
++                    self.hooks.fire(HookEvent::Enter);
++                }
++                CoreAction::ExitScrollMode => {
++                    if self.gb6.held {
++                        self.output.push_raw(InputEvent::new(EventType::KEY.0, KeyCode::BTN_TASK.0, 0));
++                        self.gb6.held = false;
++                    }
++                    self.gb6.send("E");
++                    self.gb6.last = (0, 0);
++                    self.hooks.fire(HookEvent::Exit);
++                }
+                 _ => {}
+             }
+             self.output.push_action(&action);
+         }
++        if self.engine.state() == EngineState::Scrolling {
++            let off = (self.engine.offset_x_units(), self.engine.offset_y_units());
++            if off != self.gb6.last {
++                self.gb6.last = off;
++                self.gb6.send(&format!("M {} {}", off.0, off.1));
++            }
++        }
+         self.note_state();
+     }
+ 
+@@ -1906,3 +1930,40 @@
+         assert!(parse_assignment("a", "1\nb = 2").is_err());
+     }
+ }
++
++
++/// galaxybook6-autoscroll additions (patch gb6-overlay.patch), enabled from the environment only:
++/// * `WHEELTANI_GB6_HOLD_BUTTON=1` — hold the unused BTN_TASK on the virtual mouse while scrolling, so the
++///   compositor keeps the wheel events on the window where scrolling started (implicit pointer grab) while
++///   the cursor itself moves freely;
++/// * `WHEELTANI_GB6_OVERLAY=<socket>` — report "B" (begin), "M dx dy" (offset from the press point) and
++///   "E" (end) as datagrams to the on-screen indicator. Non-blocking; nothing happens if nobody listens.
++#[derive(Debug)]
++struct Gb6 {
++    hold_button: bool,
++    held: bool,
++    last: (i32, i32),
++    sock: Option<(std::os::unix::net::UnixDatagram, PathBuf)>,
++}
++
++impl Gb6 {
++    fn from_env() -> Self {
++        let sock = std::env::var_os("WHEELTANI_GB6_OVERLAY").and_then(|p| {
++            let s = std::os::unix::net::UnixDatagram::unbound().ok()?;
++            s.set_nonblocking(true).ok()?;
++            Some((s, PathBuf::from(p)))
++        });
++        Self {
++            hold_button: std::env::var_os("WHEELTANI_GB6_HOLD_BUTTON").is_some_and(|v| v == "1"),
++            held: false,
++            last: (0, 0),
++            sock,
++        }
++    }
++
++    fn send(&self, msg: &str) {
++        if let Some((s, path)) = &self.sock {
++            let _ = s.send_to(msg.as_bytes(), path);
++        }
++    }
++}

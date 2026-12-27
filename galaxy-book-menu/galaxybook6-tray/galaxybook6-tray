@@ -1,0 +1,1544 @@
+#!/usr/bin/python3 -I
+"""Galaxy Book: a system tray menu with the settings of the laptop.
+
+No Qt or GTK: StatusNotifierItem and com.canonical.dbusmenu are spoken directly through GIO, so it
+works in any tray (Plasma, Noctalia). Nothing is polled: the state is read
+when the menu opens, the rest arrives as D-Bus signals.
+"""
+import glob, json, math, os, re, shutil, struct, subprocess, sys, time
+import gi
+gi.require_version('GLibUnix', '2.0')
+from gi.repository import Gio, GLib, GLibUnix
+
+RU = os.environ.get('LANG', '').startswith('ru')
+
+
+def tr(en, ru):
+    """Text in the system language: LANG is used, not LC_TIME."""
+    return ru if RU else en
+
+HELPER = '/usr/lib/galaxybook6-tray/helper'
+CONF = os.path.join(GLib.get_user_config_dir(), 'galaxybook6-tray.json')
+FW = '/sys/class/firmware-attributes/samsung-galaxybook/attributes/'
+VCAM = 'galaxybook6-vcam.service'
+ASCROLL = 'galaxybook6-autoscroll.service'         # wheel autoscroll (package galaxybook6-autoscroll)
+ASET = os.path.join(GLib.get_user_config_dir(), 'galaxybook6-autoscroll', 'settings.toml')
+AWAKE_DIALOG = '/usr/lib/galaxybook6-tray/awake-dialog'
+SPEEDS = {  # autoscroll speed profiles (Wheeltani settings.toml)
+    'slow':   {'min_speed_detents_per_second': 1.0, 'max_speed_detents_per_second': 18.0, 'acceleration_exponent': 1.8},
+    'normal': {'min_speed_detents_per_second': 1.5, 'max_speed_detents_per_second': 32.0, 'acceleration_exponent': 1.6},
+    'fast':   {'min_speed_detents_per_second': 2.5, 'max_speed_detents_per_second': 50.0, 'acceleration_exponent': 1.4},
+}
+FNKEY = '/usr/bin/galaxybook6-fnkey'          # Fn+F10 / Fn+F11 (package galaxybook6-fnkeys)
+V = GLib.Variant
+MODES = {'quiet': 'power-saver', 'balanced': 'balanced', 'performance': 'performance'}
+DARK, LAMP, BRIGHT, QUIET = (1, 2, 3, 5, 8), (3, 5, 8, 10), (10, 15, 20, 30, 50, 100, 200), (5, 10, 20, 30, 60, 0)
+
+XML = '''<node>
+<interface name="org.kde.StatusNotifierItem">
+ <property name="Category" type="s" access="read"/><property name="Id" type="s" access="read"/>
+ <property name="Title" type="s" access="read"/><property name="Status" type="s" access="read"/>
+ <property name="IconName" type="s" access="read"/><property name="IconThemePath" type="s" access="read"/>
+ <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+ <property name="ItemIsMenu" type="b" access="read"/><property name="Menu" type="o" access="read"/>
+ <method name="ContextMenu"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+ <method name="Activate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+ <method name="SecondaryActivate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+ <method name="Scroll"><arg type="i" direction="in"/><arg type="s" direction="in"/></method>
+ <signal name="NewIcon"/><signal name="NewToolTip"/>
+</interface>
+<interface name="com.canonical.dbusmenu">
+ <property name="Version" type="u" access="read"/><property name="TextDirection" type="s" access="read"/>
+ <property name="Status" type="s" access="read"/><property name="IconThemePath" type="as" access="read"/>
+ <method name="GetLayout"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="as" direction="in"/>
+  <arg type="u" direction="out"/><arg type="(ia{sv}av)" direction="out"/></method>
+ <method name="GetGroupProperties"><arg type="ai" direction="in"/><arg type="as" direction="in"/><arg type="a(ia{sv})" direction="out"/></method>
+ <method name="GetProperty"><arg type="i" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="out"/></method>
+ <method name="Event"><arg type="i" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="in"/><arg type="u" direction="in"/></method>
+ <method name="EventGroup"><arg type="a(isvu)" direction="in"/><arg type="ai" direction="out"/></method>
+ <method name="AboutToShow"><arg type="i" direction="in"/><arg type="b" direction="out"/></method>
+ <method name="AboutToShowGroup"><arg type="ai" direction="in"/><arg type="ai" direction="out"/><arg type="ai" direction="out"/></method>
+ <signal name="LayoutUpdated"><arg type="u"/><arg type="i"/></signal>
+ <signal name="ItemsPropertiesUpdated"><arg type="a(ia{sv})"/><arg type="a(ias)"/></signal>
+</interface></node>'''
+
+
+def read(path, default=None):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def run(argv, done=None):
+    """Run a command without blocking the menu; done(ok, stdout, stderr)."""
+    try:
+        p = Gio.Subprocess.new(argv, Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE)
+    except GLib.Error as e:
+        if done:
+            done(False, '', e.message)
+        return
+
+    def fin(p, r):
+        try:
+            _, out, err = p.communicate_utf8_finish(r)
+        except GLib.Error as e:
+            out, err = '', e.message
+        if done:
+            done(p.get_if_exited() and p.get_exit_status() == 0, out or '', err or '')
+    p.communicate_utf8_async(None, None, fin)
+
+
+class Bus:
+    """A thin wrapper: D-Bus calls that do not crash the program when a service is missing."""
+    def __init__(self, kind):
+        self.c = Gio.bus_get_sync(kind)
+
+    def call(self, name, path, iface, method, args=None, timeout=1500, start=True):
+        fl = Gio.DBusCallFlags.NONE if start else Gio.DBusCallFlags.NO_AUTO_START
+        try:
+            r = self.c.call_sync(name, path, iface, method, args, None, fl, timeout, None).unpack()
+            return r[0] if len(r) == 1 else r
+        except GLib.Error:
+            return None
+
+    def get(self, name, path, iface, prop, start=True):
+        return self.call(name, path, 'org.freedesktop.DBus.Properties', 'Get', V('(ss)', (iface, prop)), start=start)
+
+    def on(self, name, iface, signal, path, cb, arg0=None):
+        return self.c.signal_subscribe(name, iface, signal, path, arg0, Gio.DBusSignalFlags.NONE,
+                                       lambda c, s, p, i, n, a: cb(a.unpack()))
+
+
+class Screen:
+    """The built-in screen: VRR, top refresh rate, KDE automatic brightness. Each compositor has its own way."""
+    RATES = (120, 100, 90, 75, 60, 48)
+
+    def __init__(self, conf):
+        self.conf = conf
+        d = os.environ.get('XDG_CURRENT_DESKTOP', '').lower()
+        self.kind = ('kde' if 'kde' in d else 'hypr' if os.environ.get('HYPRLAND_INSTANCE_SIGNATURE')
+                     else 'wlr' if os.environ.get('WAYLAND_DISPLAY') and shutil.which('wlr-randr') and 'gnome' not in d else None)
+        # vrr: 0 off, 1 always, 2 full screen only; hz: rate limit; rates: what the panel can do
+        self.out, self.vrr, self.hz, self.rates, self.auto, self.res, self.mon = 'eDP-1', None, None, (), None, None, {}
+        self.ext = []        # models of the external monitors (Hyprland)
+
+    def state(self):
+        return self.vrr, self.hz, self.rates, self.auto, self.ext
+
+    def refresh(self, cb, always=False):
+        argv = {'kde': ['env', 'LC_ALL=C.UTF-8', 'kscreen-doctor', '-o'], 'hypr': ['hyprctl', '-j', 'monitors'],
+                'wlr': ['wlr-randr', '--json']}.get(self.kind)
+        if not argv:
+            return
+
+        def done(ok, out, err):
+            old = self.state()
+            try:
+                getattr(self, 'parse_' + self.kind)(out)
+            except (ValueError, KeyError, StopIteration, TypeError, AttributeError, IndexError):
+                self.vrr = self.hz = self.auto = self.res = None   # the panel is off (dock, lid): no rule is sent
+                self.rates, self.mon = (), {}
+            if self.kind == 'hypr':
+                def lua(ok, out, err):             # the choice is kept by us and applied by vrr.lua, if hyprland.lua loads it
+                    self.vrr = (self.conf['vrr'] if self.conf['vrr'] in (0, 1, 2) else 0) if ok and out.strip() == 'ok' else None
+                    if always or old != self.state():
+                        cb()
+                return run(['hyprctl', 'eval', 'assert(galaxybook6_vrr)'], lua)
+            if always or old != self.state():
+                cb()
+        run(argv, done)
+
+    def found(self, modes, cur):
+        """modes: [(width, height, Hz)] of this screen, cur: the current mode."""
+        self.res = cur[:2]
+        self.hz = round(cur[2])
+        have = {round(m[2]) for m in modes if m[:2] == self.res}
+        # KWin can add its own mode; the kernel makes 90 Hz, say, by stretching the pause between frames.
+        self.rates = tuple(r for r in self.RATES if r in have or (self.kind == 'kde' and max(have) > r))
+
+    def parse_kde(self, out):
+        out = re.sub(r'\x1b\[[0-9;]*m', '', out)
+        b = next(x for x in re.split(r'(?m)^Output:\s*', out) if re.match(r'\d+ eDP', x))
+        self.out = b.split()[1]
+        m = re.findall(r'\d+:(\d+)x(\d+)@([\d.]+)(\*?)', b)
+        modes = [(int(w), int(h), float(r)) for w, h, r, _ in m]
+        self.found(modes, modes[next(i for i, x in enumerate(m) if x[3])])
+        self.vrr = {'Never': 0, 'Always': 1, 'Automatic': 2}.get(re.search(r'Vrr:\s*(\w+)', b)[1])
+        a = re.search(r'Automatic brightness:\s*supported, (\w+)', b)
+        self.auto = a[1] == 'enabled' if a else None
+
+    def parse_hypr(self, out):
+        all_ = json.loads(out)
+        self.ext = sorted({(o.get('model') or '').strip() for o in all_ if not o['name'].startswith('eDP')} - {''})
+        o = self.mon = next(o for o in all_ if o['name'].startswith('eDP'))
+        self.out = o['name']
+        modes = [(int(w), int(h), float(r)) for w, h, r in re.findall(r'(\d+)x(\d+)@([\d.]+)', ' '.join(o['availableModes']))]
+        self.found(modes, (o['width'], o['height'], o['refreshRate']))
+
+    def parse_wlr(self, out):
+        o = next(o for o in json.loads(out) if o['name'].startswith('eDP'))
+        self.out = o['name']
+        modes = [(m['width'], m['height'], m['refresh']) for m in o['modes']]
+        self.found(modes, modes[next(i for i, m in enumerate(o['modes']) if m['current'])])
+        self.vrr = int(bool(o.get('adaptive_sync')))
+
+    def set_vrr(self, n, done):
+        if self.kind == 'kde':
+            argv = ['kscreen-doctor', f'output.{self.out}.vrrpolicy.{("never", "always", "automatic")[n]}']
+        elif self.kind == 'hypr':
+            return self.hypr_vrr(done)
+        else:
+            argv = ['wlr-randr', '--output', self.out, '--adaptive-sync', 'enabled' if n else 'disabled']
+        run(argv, done)
+
+    def set_hz(self, hz, done):
+        if not self.res:
+            return done(False, '', tr('screen not found', 'экран не найден'))
+        w, h = self.res
+        if self.kind == 'kde':
+            mode = ['kscreen-doctor', f'output.{self.out}.mode.{w}x{h}@{hz}']
+
+            def check(ok, out, err):
+                has = re.search(rf'\d+:{w}x{h}@(?:{hz}\.[0-4]|{hz - 1}\.[5-9])', re.sub(r'\x1b\[[0-9;]*m', '', out))
+                if has:
+                    return run(mode, done)
+                run(['kscreen-doctor', f'output.{self.out}.addCustomMode.{w}.{h}.{hz}000.reduced'],
+                    lambda ok, out, err: run(mode, done) if ok else done(ok, out, err))
+            return run(['env', 'LC_ALL=C.UTF-8', 'kscreen-doctor', '-o'], check)
+        if self.kind == 'hypr':
+            return self.hypr_rule(hz, done)
+        run(['wlr-randr', '--output', self.out, '--mode', f'{w}x{h}@{hz}Hz'], done)
+
+    def hypr_vrr(self, done):
+        """/usr/share/galaxybook6-tray/vrr.lua reads the mode and the monitors from our file and applies them."""
+        run(['hyprctl', 'eval', 'galaxybook6_vrr.apply()'], lambda ok, out, err: done(ok and out.strip() == 'ok', out, err or out))
+
+    def hypr_rule(self, hz, done):
+        """A rule for the built-in screen only: external monitors are left alone. VRR is added to it by vrr.lua.
+
+        The current position is passed on, so the screen stays where the monitor profile put it.
+        """
+        if not self.res:
+            return done(False, '', tr('screen not found', 'экран не найден'))
+        m, (w, h) = self.mon, self.res
+        run(['hyprctl', 'eval', f'hl.monitor({{ output = "{self.out}", mode = "{w}x{h}@{hz}", '
+                                f'position = "{m.get("x", 0)}x{m.get("y", 0)}", '
+                                f'scale = {m["scale"]:.6f}, transform = {m.get("transform", 0)} }})'], done)
+
+    def set_auto(self, on, done):
+        run(['kscreen-doctor', f'output.{self.out}.autoBrightness.{"enable" if on else "disable"}'], done)
+
+
+class Light:
+    """The ambient light sensor (iio-sensor-proxy). Claimed only while somebody needs it."""
+    SP = ('net.hadess.SensorProxy', '/net/hadess/SensorProxy', 'net.hadess.SensorProxy')
+
+    def __init__(self, sys_):
+        self.sys, self.have, self.lux, self.users, self.watch = sys_, False, None, {}, []
+
+    def start(self):
+        Gio.bus_watch_name(Gio.BusType.SYSTEM, self.SP[0], Gio.BusNameWatcherFlags.NONE,
+                           lambda *a: self.sensor(True), lambda *a: self.sensor(False))
+        self.sys.on(self.SP[0], 'org.freedesktop.DBus.Properties', 'PropertiesChanged', self.SP[1], self.changed)
+
+    def sensor(self, up):
+        self.have = bool(up and self.sys.get(*self.SP, 'HasAmbientLight', start=False))
+        if self.have and self.users:                 # the service was restarted
+            self.sys.call(*self.SP, 'ClaimLight', timeout=5000)
+        for f in self.watch:
+            f()
+
+    def claim(self, who, cb):
+        if not self.users:
+            self.sys.call(*self.SP, 'ClaimLight', timeout=5000)
+            self.lux = None
+        self.users[who] = cb
+        GLib.timeout_add(1500, self.first, who)
+
+    def first(self, who):
+        # Somebody else already holds the sensor and the light does not change: no signal will come, so read it.
+        if self.lux is None and who in self.users:
+            self.changed((None, {'LightLevel': self.sys.get(*self.SP, 'LightLevel')}))
+        elif who in self.users:
+            self.users[who](self.lux)
+        return False
+
+    def release(self, who):
+        if self.users.pop(who, None) and not self.users:
+            self.sys.call(*self.SP, 'ReleaseLight')
+
+    def changed(self, a):
+        if 'HasAmbientLight' in a[1] and bool(a[1]['HasAmbientLight']) != self.have:
+            self.sensor(True)
+        v = a[1].get('LightLevel')
+        if v is not None and v >= 0 and self.users:
+            self.lux = v
+            for cb in list(self.users.values()):
+                cb(v)
+
+
+class AutoBright:
+    """Automatic brightness of the laptop screen. Brightness = a curve over the light level + a correction.
+
+    It changes only when the light has changed noticeably (by STEP % on the curve) and stays so: HOLD[0] ms when it gets
+    brighter, HOLD[1] ms when darker (a shadow or a hand over the sensor does not count). Only a person changes the correction:
+    with the keys or the slider (Noctalia notes that in the file MARK) or in the menu. A difference between "what we set" and
+    "what it is" means nothing: a write during sleep is lost, and must not be taken for a correction.
+    With the lid closed, during sleep and on another console the sensor is ignored. External monitors are left alone.
+    Who changed the brightness and when: ~/.local/state/galaxybook6-tray/brightness.log
+    """
+    STEP, HOLD, RAMP, TICK = 10, (4000, 8000), 1800, 50
+    KDE = ('org.kde.ScreenBrightness', '/org/kde/ScreenBrightness/display0', 'org.kde.ScreenBrightness.Display')
+    MARK = os.path.join(GLib.get_user_runtime_dir(), 'galaxybook6-brightness-user')
+    LOG = os.path.join(GLib.get_user_state_dir(), 'galaxybook6-tray', 'brightness.log')
+    SYS = '/sys/class/backlight'
+
+    def __init__(self, app):
+        self.app, self.dir = app, next(iter(glob.glob(self.SYS + '/*')), None)
+        self.on, self.last, self.base, self.timer, self.ramp, self.wait = False, None, None, 0, 0, 0
+        self.asleep, self.wrote, self.mark = False, 0, 0
+        if not self.dir:
+            return
+        self.watch_mark = Gio.File.new_for_path(self.MARK).monitor_file(Gio.FileMonitorFlags.NONE, None)
+        self.watch_mark.connect('changed', lambda m, f, o, ev: ev in (Gio.FileMonitorEvent.CHANGES_DONE_HINT, Gio.FileMonitorEvent.CREATED) and self.human())
+        app.sys.on('org.freedesktop.login1', 'org.freedesktop.login1.Manager', 'PrepareForSleep', '/org/freedesktop/login1',
+                   lambda a: self.sleep(a[0]))
+        app.sys.on('org.freedesktop.UPower', 'org.freedesktop.DBus.Properties', 'PropertiesChanged', '/org/freedesktop/UPower',
+                   lambda a: 'LidIsClosed' in a[1] and self.lid(a[1]['LidIsClosed']))
+        try:
+            gi.require_version('GUdev', '1.0')
+            from gi.repository import GUdev
+            self.udev = GUdev.Client.new(['backlight'])
+            self.udev.connect('uevent', lambda c, action, dev: self.seen())
+        except (ImportError, ValueError):
+            self.udev = None
+
+    def log(self, who, text):
+        try:
+            os.makedirs(os.path.dirname(self.LOG), exist_ok=True)
+            if os.path.exists(self.LOG) and os.path.getsize(self.LOG) > 200000:
+                os.replace(self.LOG, self.LOG + '.1')
+            with open(self.LOG, 'a') as f:
+                f.write(time.strftime('%d.%m %H:%M:%S ') + f'{who}: {text}\n')
+        except OSError:
+            pass
+
+    @staticmethod
+    def curve(lux):
+        return min(100, 20 + 80 * math.log10(1 + lux) / 3)
+
+    def kde(self):
+        """The top of Plasma's brightness scale, or None if this is not Plasma."""
+        return self.app.screen.kind == 'kde' and self.app.ses.get(*self.KDE, 'MaxBrightness', start=False) or None
+
+    def get(self):
+        m = self.kde()
+        if m:
+            return 100 * self.app.ses.get(*self.KDE, 'Brightness') / m
+        return 100 * int(read(self.dir + '/brightness')) / int(read(self.dir + '/max_brightness'))
+
+    def put(self, pct, final=False):
+        self.last, self.wrote = pct, time.monotonic()
+        m = self.kde()
+        if m:
+            return self.app.ses.call(*self.KDE, 'SetBrightness', V('(iu)', (round(m * pct / 100), 1)))     # 1: no on-screen scale
+        n = max(1, round(int(read(self.dir + '/max_brightness')) * pct / 100))
+        self.app.sys.c.call('org.freedesktop.login1', '/org/freedesktop/login1/session/auto', 'org.freedesktop.login1.Session',
+                            'SetBrightness', V('(ssu)', ('backlight', os.path.basename(self.dir), n)), None, Gio.DBusCallFlags.NONE, 1500, None, None)
+        # Noctalia does not notice writes by others: the last step tells it the value, so that its slider is right.
+        if final and self.app.screen.kind == 'hypr' and shutil.which('noctalia'):
+            run(['noctalia', 'msg', 'brightness-set', self.app.screen.out, f'{round(pct)}%'])
+
+    def able(self):
+        """May the brightness be changed now: not asleep, lid open, our session on screen."""
+        nr = os.environ.get('XDG_VTNR')
+        tty = read('/sys/class/tty/tty0/active')
+        return not self.asleep and not (nr and tty and tty != f'tty{nr}') and not self.app.awake.lid_closed()
+
+    def seen(self):
+        """The brightness changed (kernel event). A change by another program is only logged: the correction stays."""
+        now = time.monotonic()
+        if now - self.wrote > 1 and now - self.mark > 1:
+            pct = round(self.get())
+            if self.last is None or abs(pct - self.last) > 1:
+                self.last = pct
+                self.log('other program', f'{pct}%, correction not changed')
+
+    def human(self):
+        """A person pressed a brightness key or moved the slider."""
+        name, _, val = (read(self.MARK) or '').partition(' ')
+        if not name.startswith('eDP') or not val.strip().isdigit():
+            return
+        pct, lux = int(val), self.app.light.lux
+        self.mark, self.last = time.monotonic(), pct
+        self.log('user', f'{pct}%')
+        if self.on and lux is not None and self.able():
+            self.stop()
+            self.base = lux
+            shift = max(-50, min(50, round(pct - self.curve(lux))))
+            if shift != self.app.conf['bright_shift']:
+                self.app.save(bright_shift=shift)
+                self.log('user', f'correction {shift:+d}% at {lux:.0f} lx')
+                self.app.changed()
+
+    def apply(self):
+        on = bool(self.dir and self.app.light.have and self.app.conf['bright_auto'])
+        if on and not self.on:
+            self.last = self.base = None
+            self.log('auto', 'on')
+            self.app.light.claim('screen', self.feed)
+        elif self.on and not on:
+            self.app.light.release('screen')
+            self.stop()
+            self.log('auto', 'off' if self.app.light.have else 'light sensor is gone')
+        self.on = on
+        self.app.changed()
+
+    def stop(self):
+        for t in (self.timer, self.ramp, self.wait):
+            if t:
+                GLib.source_remove(t)
+        self.timer = self.ramp = self.wait = 0
+
+    def sleep(self, down):
+        self.asleep = bool(down)
+        self.stop()
+        self.log('system', 'going to sleep' if down else 'woke up')
+        if not down:
+            self.again(3000)
+
+    def lid(self, closed):
+        self.stop()
+        self.log('system', 'lid closed, sensor ignored' if closed else 'lid opened')
+        if not closed:
+            self.again(2000)
+
+    def again(self, ms):
+        """Look at the sensor again in ms; if the time is wrong, try later."""
+        def go():
+            self.wait = 0
+            if self.on:
+                lux = self.app.sys.get(*Light.SP, 'LightLevel')
+                if not self.able() or lux is None or lux < 0:
+                    self.again(2000)
+                else:
+                    self.app.light.lux = lux
+                    self.go(fresh=True)
+            return False
+        if self.wait:
+            GLib.source_remove(self.wait)
+        self.wait = GLib.timeout_add(ms, go)
+
+    def target(self):
+        return max(5, min(100, self.curve(self.app.light.lux) + self.app.conf['bright_shift']))
+
+    def feed(self, lux):
+        if lux is None or self.wait or self.ramp:
+            return
+        if self.base is None:                        # just switched on: go straight to the right brightness
+            return self.go(fresh=True) if self.able() else self.again(2000)
+        diff = self.curve(lux) - self.curve(self.base)
+        side = 0 if abs(diff) < self.STEP else 1 if diff > 0 else -1
+        if self.timer and side != self.side:
+            GLib.source_remove(self.timer)
+            self.timer = 0
+        if side and not self.timer:
+            self.side = side
+            self.timer = GLib.timeout_add(self.HOLD[side < 0], self.go)
+
+    def learn_kde(self):
+        """Plasma: KWin moves the slider and notes nothing, so we see it by the difference, on our own screen only."""
+        if self.on and self.last is not None and self.base is not None and not self.ramp and self.kde() and self.able():
+            now = self.get()
+            if abs(now - self.last) > 2:
+                self.last = now
+                self.app.save(bright_shift=max(-50, min(50, round(now - self.curve(self.base)))))
+
+    def retune(self, shift):
+        self.app.save(bright_shift=shift)
+        self.log('menu', f'correction {shift:+d}%')
+        if self.on and self.app.light.lux is not None and self.able():
+            self.stop()
+            self.go(fresh=True)
+        self.app.changed()
+
+    def go(self, fresh=False):
+        self.timer = 0
+        if not self.able():
+            self.again(2000)
+            return False
+        if not fresh:
+            self.learn_kde()
+        self.base = lux = self.app.light.lux
+        start, end, n = self.get(), self.target(), self.RAMP // self.TICK
+        if abs(end - start) < 1.5:
+            self.last = start
+            return False
+        self.log('auto', f'{start:.0f}% -> {end:.0f}% (light {lux:.0f} lx, correction {self.app.conf["bright_shift"]:+d}%)')
+        k = [0]
+
+        def step():
+            k[0] += 1
+            if not self.able():
+                self.ramp = 0
+                self.again(2000)
+                return False
+            x = k[0] / n
+            self.put(start + (end - start) * x * x * (3 - 2 * x), final=k[0] == n)
+            if k[0] < n:
+                return True
+            self.ramp = 0
+            self.feed(self.app.light.lux)            # the light may have changed while the brightness was moving
+            return False
+        self.ramp = GLib.timeout_add(self.TICK, step)
+        return False
+
+
+class KbdAuto:
+    """Keyboard backlight by the light sensor: each light zone has its own level. Modes (menu): "Two levels" is
+    dark, dim, light; "Match light" is dark, dim, lamp, bright. Each has its own limits and levels.
+
+    Zone limits have a margin on both sides (EDGE) and new light has to last HOLD_MS: no flicker at a limit.
+    Fn+F9 changes the level of the current zone: it stays until the light moves to another zone, and is remembered.
+    No typing for kbd_off seconds: it goes out, and the very first key press lights it again. From the keyboard only the fact
+    of a press is taken: which key it was is not looked at, kept or logged. Lid closed, sleep, another console: light off.
+    Measurements and decisions: ~/.local/state/galaxybook6-tray/keyboard.log
+    """
+    HOLD_MS, LEARN_MS, WAKE_MS = 2000, 1500, 2000
+    # In "Match light" the zones are closer. Measured: darkness 0-0.5 lx, a lamp 9-14, daylight from 25.
+    MODES = {'two': (('kbd_dark', 'kbd_light'), 'kbd_levels', ('dark', 'dim', 'light'), 1.5),
+             'match': (('kbd_m_dark', 'kbd_m_lamp', 'kbd_m_light'), 'kbd_m_levels', ('dark', 'dim', 'lamp', 'bright'), 1.3)}
+    UP = ('org.freedesktop.UPower', '/org/freedesktop/UPower')
+    DEVICE, INPUT = 'AT Translated Set 2 keyboard', '/sys/class/input/event*/device/name'
+    LOG = os.path.join(GLib.get_user_state_dir(), 'galaxybook6-tray', 'keyboard.log')
+    EVENT = struct.Struct('llHHi')
+
+    def __init__(self, app):
+        self.app, self.sys = app, app.sys
+        self.claimed = self.idle = self.lid = self.asleep = False
+        self.zone = self.want = self.kbd = self.pressed = self.now = None
+        self.timer = self.learning = self.quiet = self.reopen = self.fd_src = self.wait = 0
+        self.fd, self.last, self.quiet_until = -1, 0, 0
+        self.sys.on(self.UP[0], 'org.freedesktop.UPower.KbdBacklight', 'BrightnessChangedWithSource', None, self.key)
+        self.sys.on(self.UP[0], 'org.freedesktop.DBus.Properties', 'PropertiesChanged', self.UP[1],
+                    lambda a: 'LidIsClosed' in a[1] and self.lid_changed(bool(a[1]['LidIsClosed'])))
+        self.sys.on('org.freedesktop.login1', 'org.freedesktop.login1.Manager', 'PrepareForSleep', '/org/freedesktop/login1',
+                    lambda a: self.sleep(bool(a[0])))
+
+    def log(self, text):
+        try:
+            os.makedirs(os.path.dirname(self.LOG), exist_ok=True)
+            if os.path.exists(self.LOG) and os.path.getsize(self.LOG) > 100000:
+                os.replace(self.LOG, self.LOG + '.1')
+            with open(self.LOG, 'a') as f:
+                f.write(time.strftime('%d.%m %H:%M:%S ') + text + '\n')
+        except OSError:
+            pass
+
+    # ---- switching on, and light
+    def apply(self):
+        on = bool(self.app.light.have and self.app.conf['kbd_auto'])
+        if on and not self.claimed:
+            self.claimed, self.zone, self.now, self.idle = True, None, None, False
+            self.lid = bool(self.sys.get(*self.UP, 'org.freedesktop.UPower', 'LidIsClosed'))
+            self.listen()
+            self.touch()
+            self.app.light.claim('kbd', self.feed)
+        elif self.claimed and not on:
+            self.claimed = False
+            self.app.light.release('kbd')
+            for t in ('timer', 'learning', 'quiet', 'reopen', 'wait'):
+                self.drop(t)
+            self.close()
+        self.app.changed()
+
+    def drop(self, name):
+        if getattr(self, name):
+            GLib.source_remove(getattr(self, name))
+        setattr(self, name, 0)
+
+    def mode(self):
+        return self.MODES.get(self.app.conf.get('kbd_mode'), self.MODES['two'])
+
+    def pick(self, lux):
+        """The zone number, from dark to light. The current one is left only past its limit plus the margin."""
+        edges, k, z = [self.app.conf[n] for n in self.mode()[0]], self.mode()[3], self.zone
+        if z is not None and (z == 0 or lux >= edges[z - 1] / k) and (z == len(edges) or lux < edges[z] * k):
+            return z
+        return sum(lux >= e for e in edges)
+
+    def feed(self, lux):
+        if lux is None or lux < 0 or self.lid or self.asleep or self.wait:
+            return
+        z = self.pick(lux)
+        if z == self.zone:
+            self.drop('timer')
+            self.want = None
+        elif z != self.want or not self.timer:
+            self.drop('timer')
+            self.want = z
+            self.timer = GLib.timeout_add(1 if self.zone is None else self.HOLD_MS, self.switch)
+
+    def switch(self):
+        self.timer, self.zone, self.want = 0, self.want, None
+        self.log(f'{self.app.light.lux:g} lx: {self.mode()[2][self.zone]}, level {self.level()}')
+        self.show()
+        self.app.changed()
+        return False
+
+    def retune(self):
+        """The user changed a setting in the menu: show it at once, without waiting."""
+        self.drop('timer')
+        self.want, self.zone = None, None
+        self.touch()
+        if self.claimed and self.app.light.lux is not None:
+            self.feed(self.app.light.lux)
+
+    # ---- the level
+    def level(self):
+        return 0 if self.zone is None else self.app.conf[self.mode()[1]][self.zone]
+
+    def show(self):
+        if not self.claimed or self.learning or self.zone is None:
+            return
+        n = 0 if self.idle or self.lid or self.asleep else self.level()
+        if n != self.now and (n == 0 or self.app.bright.able()):
+            self.set(n)
+
+    def set(self, n):
+        self.now = n
+        if not self.kbd:
+            p = self.sys.call(*self.UP, 'org.freedesktop.UPower', 'EnumerateKbdBacklights') or []
+            self.kbd = next((x for x in p if 'galaxybook' in x), None)
+        if self.kbd:                                 # do not wait for the reply: a key press has to light it at once
+            self.sys.c.call(self.UP[0], self.kbd, 'org.freedesktop.UPower.KbdBacklight', 'SetBrightness',
+                            V('(i)', (n,)), None, Gio.DBusCallFlags.NONE, 1500, None, None)
+
+    # ---- key presses
+    def listen(self):
+        self.close()
+        for f in glob.glob(self.INPUT):
+            if read(f) == self.DEVICE:
+                try:
+                    self.fd = os.open('/dev/input/' + f.split('/')[-3], os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+                    self.fd_src = GLibUnix.fd_add_full(GLib.PRIORITY_HIGH, self.fd, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self.typed)
+                except OSError as e:
+                    self.log(f'keyboard: {e.strerror}, the light will not turn off by itself')
+                break
+
+    def close(self):
+        self.drop('fd_src')
+        if self.fd >= 0:
+            os.close(self.fd)
+        self.fd = -1
+
+    def typed(self, fd, cond):
+        try:
+            data = os.read(fd, self.EVENT.size * 64)
+        except BlockingIOError:
+            return True
+        except OSError:                              # the keyboard is gone: open it again a little later
+            self.fd_src = 0
+            self.close()
+            self.drop('reopen')
+            self.reopen = GLib.timeout_add(3000, lambda: (setattr(self, 'reopen', 0), self.listen(), self.touch(), False)[3])
+            return False
+        if any(kind == 1 and down == 1 for _, _, kind, _, down in self.EVENT.iter_unpack(data[:len(data) // self.EVENT.size * self.EVENT.size])):
+            self.touch()
+        return True
+
+    def touch(self):
+        """A key was pressed (or the lid opened, or a setting changed): light up and start counting again."""
+        self.last = time.monotonic()
+        if self.idle:
+            self.idle = False
+        self.show()
+        off = self.app.conf['kbd_off']
+        if off and not self.quiet and self.fd >= 0:
+            self.quiet = GLib.timeout_add(int(off * 1000), self.check)
+
+    def check(self):
+        off, self.quiet = self.app.conf['kbd_off'], 0
+        if not off or not self.claimed or self.fd < 0:
+            return False
+        left = self.last + off - time.monotonic()
+        if left > .05:
+            self.quiet = GLib.timeout_add(int(left * 1000) + 20, self.check)
+        else:
+            self.idle = True
+            self.show()
+        return False
+
+    # ---- lid and sleep
+    def lid_changed(self, closed):
+        if closed == self.lid:
+            return
+        self.lid = closed
+        self.edge()
+
+    def sleep(self, down):
+        self.asleep = down
+        self.edge()
+
+    def edge(self):
+        self.drop('timer')
+        self.drop('learning')
+        self.want = None
+        self.quiet_until = time.monotonic() + 3      # the firmware changes the light around sleep by itself: that is not a person
+        if self.lid or self.asleep:
+            return self.show()
+        self.now = None                              # after sleep we do not know what is really set
+        self.touch()
+        self.drop('wait')
+        self.wait = GLib.timeout_add(self.WAKE_MS, self.again)
+
+    def again(self):
+        self.wait = 0
+        if self.claimed:
+            lux = self.sys.get(*Light.SP, 'LightLevel')
+            if lux is not None and lux >= 0:
+                self.app.light.lux = lux
+                self.feed(lux)
+        return False
+
+    # ---- Fn+F9
+    def key(self, a):
+        if a[1] != 'internal' or not self.claimed or self.lid or self.asleep or time.monotonic() < self.quiet_until:
+            return                                   # internal is Fn+F9, our own writes arrive as external
+        self.pressed = self.now = a[0]               # it cycles through the levels: wait for the one the user stops at
+        self.idle, self.last = False, time.monotonic()
+        self.drop('learning')
+        self.learning = GLib.timeout_add(self.LEARN_MS, self.learn)
+
+    def learn(self):
+        self.learning = 0
+        if self.zone is not None:
+            levels = list(self.app.conf[self.mode()[1]])
+            levels[self.zone] = self.pressed
+            self.app.save(**{self.mode()[1]: levels})
+            self.log(f'{self.app.light.lux:g} lx: {self.mode()[2][self.zone]}, the user chose level {self.pressed}')
+        self.touch()
+        self.app.changed()
+        return False
+
+
+class Profile:
+    """Performance mode: power-profiles-daemon (the one KDE shows) + "quiet" of the Samsung driver."""
+    PPD = ('org.freedesktop.UPower.PowerProfiles', '/org/freedesktop/UPower/PowerProfiles', 'org.freedesktop.UPower.PowerProfiles')
+
+    def __init__(self, app):
+        self.app, self.sys, self.timer, self.fails = app, app.sys, 0, 0
+        self.dir = next((d for d in glob.glob('/sys/class/platform-profile/*') if read(d + '/name') == 'samsung-galaxybook'), None)
+        self.sys.on(self.PPD[0], 'org.freedesktop.DBus.Properties', 'PropertiesChanged', self.PPD[1],
+                    lambda a: self.later() if 'ActiveProfile' in a[1] else None)
+        self.later()
+
+    def active(self):
+        p = self.sys.get(*self.PPD, 'ActiveProfile')
+        return next((k for k, v in MODES.items() if v == p), None)
+
+    def later(self):
+        if self.timer:
+            GLib.source_remove(self.timer)
+        self.timer = GLib.timeout_add(800, self.sync)
+        self.app.changed()
+
+    def sync(self):
+        """Make the Samsung fan profile follow the power profile."""
+        self.timer = 0
+        m = self.active()
+        if m and self.dir and read(self.dir + '/profile') != m and self.fails < 3:
+            def done(ok, out, err):
+                self.fails = 0 if ok else self.fails + 1
+                self.app.changed()
+            run(['pkexec', HELPER, 'profile', m], done)
+        return False
+
+    def set(self, m, again=True):
+        self.fails = 0
+        r = self.sys.call(self.PPD[0], self.PPD[1], 'org.freedesktop.DBus.Properties', 'Set',
+                          V('(ssv)', (self.PPD[2], 'ActiveProfile', V('s', MODES[m]))))
+        if r is None:
+            return self.app.error(tr('Could not change the power profile', 'Не удалось сменить профиль питания'))
+        # The daemon sometimes falls from performance back to balanced: check once.
+        if again:
+            GLib.timeout_add(1200, lambda: (self.active() != m and self.set(m, False), False)[1])
+
+
+def rtx():
+    """State of the discrete GPU. Only reads sysfs and /proc, which does not wake the card."""
+    dev = next((d for d in glob.glob('/sys/bus/pci/devices/*') if read(d + '/vendor') == '0x10de'
+                and read(d + '/class', '').startswith('0x03')), None)
+    if not dev:
+        return tr('RTX: not found', 'RTX: не найдена'), '', [], []
+    st = {'active': tr('active', 'работает'), 'suspended': tr('asleep', 'спит'), 'resuming': tr('waking up', 'просыпается'), 'suspending': tr('falling asleep', 'засыпает')}.get(read(dev + '/power/runtime_status'), tr('unknown', 'неизвестно'))
+    on, off = (int(read(dev + f'/power/runtime_{k}_time', '0')) / 60000 for k in ('active', 'suspended'))
+    nodes = tuple('/dev/dri/' + os.path.basename(p) for p in glob.glob(dev + '/drm/*[0-9]'))
+    use, idle = {}, {}
+    for p in glob.glob('/proc/[0-9]*'):
+        try:
+            fds = {os.readlink(e.path) for e in os.scandir(p + '/fd')}
+            d = use if any(t.startswith('/dev/nvidia') for t in fds) else idle if fds.intersection(nodes) else None
+        except OSError:
+            # Other users' processes and kwin_wayland cannot be read; these two always hold the card.
+            d = use if read(p + '/comm') in ('nvidia-powerd', 'kwin_wayland') else None
+        if d is not None:
+            n = read(p + '/comm', '?')
+            n = {'nvidia-powerd': tr('nvidia-powerd (service)', 'nvidia-powerd (служба)'), 'kwin_wayland': tr('kwin_wayland (desktop)', 'kwin_wayland (рабочий стол)')}.get(n, n)
+            d[n] = d.get(n, 0) + 1
+    names = lambda d: [n + (f' ×{c}' if c > 1 else '') for n, c in sorted(d.items())]
+    return f'RTX: {st}', tr(f'Active for {on:.1f} of {on + off:.0f} min since boot', f'С включения ноутбука работала {on:.1f} из {on + off:.0f} мин'), names(use), names(idle)
+
+
+def sleep_blockers(sys_bus, ses_bus):
+    """What keeps it awake now: [(who, why)], the steps set in Noctalia [(step, seconds)] (None = no reply) and whether the
+    window of Claude asks for it: that does not count (Noctalia patch 0015) if there is nobody else.
+    Read only, and only when the menu opens: Hyprland windows, logind block inhibitors, org.freedesktop.ScreenSaver in
+    Noctalia (ListInhibitors, patch 0014)."""
+    out, claude = [], False
+    try:
+        for c in json.loads(subprocess.run(['hyprctl', '-j', 'clients'], capture_output=True, text=True, timeout=2).stdout or '[]'):
+            if c.get('inhibitingIdle'):
+                if c.get('class') == 'com.anthropic.Claude':
+                    claude = True
+                else:
+                    out.append((c.get('class') or '?', tr('window asks to stay awake', 'окно просит не спать')))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    r = sys_bus.call(*Awake.L1, 'ListInhibitors')
+    for what, who, why, mode, *_ in r or []:
+        if mode.startswith('block') and {'idle', 'sleep'} & set(what.split(':')):
+            out.append((who, why))
+    held = ses_bus.call('org.freedesktop.ScreenSaver', '/org/freedesktop/ScreenSaver', 'org.freedesktop.ScreenSaver',
+                        'ListInhibitors', start=False)
+    for who, why in held or []:
+        if who != 'galaxybook6-tray':               # Stay awake is already shown through logind
+            out.append((who or why, why if who else ''))
+    steps = []
+    try:
+        for name in ('lock', 'screen-off', 'lock-and-suspend'):
+            got = [subprocess.run(['noctalia', 'msg', 'config-get', f'idle.behavior.{name}.{k}'], capture_output=True, text=True, timeout=2)
+                   for k in ('enabled', 'action', 'timeout')]
+            on, act, sec = (g.stdout.strip().strip('\'"') if g.returncode == 0 else '' for g in got)
+            if got[0].returncode and got[2].returncode and 'not running' in (got[0].stderr + got[0].stdout):
+                steps = None                            # Noctalia is not running
+                break
+            if on == 'true' and act and float(sec or 0) > 0:
+                steps.append((name, int(float(sec))))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        steps = None
+    return list(dict.fromkeys(out)), steps, claude
+
+
+def toml_set(path, values):
+    """Change top-level keys of a TOML settings file and leave the rest as it is."""
+    try:
+        text = open(path).read()
+    except OSError:
+        return False
+    for k, v in values.items():
+        val = (f'"{v}"' if isinstance(v, str) else ('true' if v is True else 'false' if v is False else repr(v)))
+        line = f'{k} = {val}'
+        text, n = re.subn(rf'(?m)^{re.escape(k)}\s*=.*$', line, text, count=1)
+        if not n:
+            m = re.search(r'(?m)^\s*\[', text)
+            text = text[:m.start()] + line + '\n' + text[m.start():] if m else text + '\n' + line + '\n'
+    with open(path + '.tmp', 'w') as f:
+        f.write(text)
+    os.replace(path + '.tmp', path)
+    return True
+
+
+def toml_get(path, key):
+    m = re.search(rf'(?m)^{re.escape(key)}\s*=\s*"?([^"\n#]+?)"?\s*(#.*)?$', read(path, '') or '')
+    return m.group(1).strip() if m else None
+
+
+class Awake:
+    """Stay awake: a logind inhibitor (a file descriptor: closed = released, so a crash of the menu or a logout
+    release it by themselves) and org.freedesktop.ScreenSaver.Inhibit (released when we leave the
+    bus). The timer is one GLib timeout to the end, no polling. The system sleep settings are not changed."""
+    L1 = ('org.freedesktop.login1', '/org/freedesktop/login1', 'org.freedesktop.login1.Manager')
+    UP = ('org.freedesktop.UPower', '/org/freedesktop/UPower')
+
+    def __init__(self, app):
+        self.app, self.fd, self.cookie, self.until, self.timer = app, None, None, None, 0
+        self.what = None
+        app.sys.on('org.freedesktop.UPower', 'org.freedesktop.DBus.Properties', 'PropertiesChanged', None,
+                   lambda a: self.power())
+
+    def active(self):
+        return self.until is not None
+
+    def left(self):
+        if self.until is None:
+            return ''
+        if self.until == 0:
+            return tr('until I turn it off', 'пока не выключу')
+        m = max(0, int((self.until - time.time()) // 60) + 1)
+        return tr(f'{m // 60} h {m % 60:02d} min left', f'осталось {m // 60} ч {m % 60:02d} мин') if m >= 60 else tr(f'{m} min left', f'осталось {m} мин')
+
+    def start(self, minutes):
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = 0
+        self.until = 0 if not minutes else time.time() + minutes * 60
+        if minutes:
+            self.timer = GLib.timeout_add_seconds(int(minutes * 60), self.expire)
+        self.apply()
+        self.app.set_icon()
+        if not self.power():
+            self.note(tr('Stay awake: ', 'Не спать: ') + self.left(), 'galaxybook6-tray-awake')
+
+    def stop(self, why=None, icon='galaxybook6-tray'):
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = 0
+        self.until = None
+        self.apply()
+        self.app.set_icon()
+        if why:
+            self.note(why, icon)
+
+    def expire(self):
+        self.timer = 0
+        self.stop(tr('Stay awake has ended: normal sleep is back', 'Время «Не спать» вышло: обычный сон снова работает'))
+        return False
+
+    def note(self, text, icon):
+        self.app.ses.call('org.freedesktop.Notifications', '/org/freedesktop/Notifications', 'org.freedesktop.Notifications',
+                          'Notify', V('(susssasa{sv}i)', ('Galaxy Book', 0, icon, 'Galaxy Book', text, [], {}, 5000)))
+
+    def lid_closed(self):
+        return bool(self.app.sys.get(*self.UP, 'org.freedesktop.UPower', 'LidIsClosed'))
+
+    def power(self):
+        """Battery below 15 %: switch the mode off; lid: release or take the inhibitor again."""
+        if not self.active():
+            return False
+        on_bat = self.app.sys.get(*self.UP, 'org.freedesktop.UPower', 'OnBattery')
+        pct = self.app.sys.get('org.freedesktop.UPower', '/org/freedesktop/UPower/devices/DisplayDevice',
+                               'org.freedesktop.UPower.Device', 'Percentage')
+        if on_bat and pct is not None and pct < 15:
+            self.stop(tr(f'Battery at {int(pct)}%: Stay awake is off, the laptop can sleep again', f'Заряд {int(pct)} %: «Не спать» выключен, ноутбук снова может уснуть'), 'battery-caution')
+            return True
+        self.apply()
+        return False
+
+    def apply(self):
+        c = self.app.conf
+        want = self.active() and not (self.lid_closed() and not c['awake_lid'])
+        what = None
+        if want:
+            what = 'sleep' + (':handle-lid-switch' if c['awake_lid'] else '') + ('' if c['awake_screen_off'] else ':idle')
+        if what == self.what:
+            return
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+        if self.cookie is not None:
+            self.app.ses.call('org.freedesktop.ScreenSaver', '/org/freedesktop/ScreenSaver', 'org.freedesktop.ScreenSaver',
+                              'UnInhibit', V('(u)', (self.cookie,)), start=False)
+            self.cookie = None
+        self.what = what
+        if not what:
+            return
+        try:
+            r, fds = self.app.sys.c.call_with_unix_fd_list_sync(
+                *self.L1, 'Inhibit', V('(ssss)', (what, 'Galaxy Book', tr('Stay awake (Galaxy Book menu)', 'Не спать (меню Galaxy Book)'), 'block')),
+                None, Gio.DBusCallFlags.NONE, 3000, None, None)
+            self.fd = fds.get(r.unpack()[0])
+        except GLib.Error as e:
+            print('Inhibit:', e.message, file=sys.stderr)
+        if not c['awake_screen_off']:
+            self.cookie = self.app.ses.call('org.freedesktop.ScreenSaver', '/org/freedesktop/ScreenSaver',
+                                            'org.freedesktop.ScreenSaver', 'Inhibit',
+                                            V('(ss)', ('galaxybook6-tray', tr('Stay awake', 'Не спать'))), start=False)
+
+    def custom(self):
+        def done(ok, out, err):
+            out = out.strip()
+            if ok and out.isdigit() and int(out) > 0:
+                self.start(int(out))
+            self.app.changed()
+        run([AWAKE_DIALOG], done)
+
+
+def hypr_ready():
+    """May the Hyprland config be reloaded now? During sleep the kernel moves the session to VT 63 and brings it back a second or
+    two after wake-up; a screen connected at that time has the size 0x0 for a moment. Reloading the config of Hyprland 0.57.2
+    at such a moment crashes it."""
+    nr = os.environ.get('XDG_VTNR')
+    try:
+        if nr and open('/sys/class/tty/tty0/active').read().strip() != f'tty{nr}':
+            return False
+        out = subprocess.run(['hyprctl', '-j', 'monitors'], capture_output=True, text=True, timeout=2).stdout
+        return all(m['width'] and m['height'] for m in json.loads(out))
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        return True
+
+
+class KbdLayout:
+    """Optional: another first keyboard layout while an external keyboard is connected. Off by default.
+    Switched on by two keys of ~/.config/galaxybook6-tray.json: "layout_internal" and "layout_external",
+    for example "gb" and "us". The other layouts of the list and the current layout number are kept.
+    External means a USB keyboard with LEDs (Caps Lock); USB ids in "layout_ignore" (["1234:abcd"], a mouse
+    receiver that also reports a keyboard, say) do not count. Only reacts to udev events, nothing is polled."""
+
+    def __init__(self, app, kind):
+        self.app, self.kind, self.timer = app, kind, 0
+        self.pair = (app.conf['layout_internal'], app.conf['layout_external'])
+        if kind not in ('kde', 'hypr') or not all(self.pair):
+            return
+        try:
+            gi.require_version('GUdev', '1.0')
+            from gi.repository import GUdev
+            self.udev = GUdev.Client.new(['input'])
+            self.udev.connect('uevent', lambda c, action, dev: action in ('add', 'remove') and self.later())
+        except (ImportError, ValueError):
+            self.udev = None
+        self.later(300)
+
+    def external(self):
+        try:
+            text = open('/proc/bus/input/devices').read()
+        except OSError:
+            return False
+        for block in text.split('\n\n'):
+            m = re.search(r'Vendor=(\w+) Product=(\w+)', block)
+            phys = re.search(r'^P: Phys=(.*)$', block, re.M)
+            hnd = re.search(r'^H: Handlers=(.*)$', block, re.M)
+            if not (m and phys and hnd) or not phys.group(1).startswith('usb-'):
+                continue
+            h = hnd.group(1).split()
+            if 'kbd' in h and 'leds' in h and f'{m.group(1)}:{m.group(2)}'.lower() not in self.app.conf['layout_ignore']:
+                return True
+        return False
+
+    def later(self, ms=700):                    # the many events of one connection are handled once
+        if self.timer:
+            GLib.source_remove(self.timer)
+        self.timer = GLib.timeout_add(ms, self.apply)
+        return False
+
+    def apply(self):
+        self.timer = 0
+        if self.kind == 'hypr' and not hypr_ready():
+            return self.later(1000)
+        want = self.pair[self.external()]
+        (self.apply_kde if self.kind == 'kde' else self.apply_hypr)(want)
+        return False
+
+    def apply_kde(self, want):
+        def got(ok, out, err):
+            cur = [x.strip() for x in out.strip().split(',')] if ok else []
+            if not cur or cur[0] not in self.pair or cur[0] == want:
+                return
+            new = ','.join([want] + cur[1:])
+            try:
+                (idx,) = self.app.ses.c.call_sync('org.kde.keyboard', '/Layouts', 'org.kde.KeyboardLayouts', 'getLayout',
+                                                  None, GLib.VariantType('(u)'), 0, 2000, None).unpack()
+            except GLib.Error:
+                idx = None
+
+            def written(ok, *_):
+                if not ok:
+                    return
+                self.app.ses.c.emit_signal(None, '/Layouts', 'org.kde.keyboard', 'reloadConfig', None)
+                if idx is not None:
+                    GLib.timeout_add(400, lambda: self.app.ses.call('org.kde.keyboard', '/Layouts', 'org.kde.KeyboardLayouts',
+                                                                    'setLayout', V('(u)', (idx,))) and False)
+            run(['kwriteconfig6', '--file', 'kxkbrc', '--group', 'Layout', '--key', 'LayoutList', new], written)
+        run(['kreadconfig6', '--file', 'kxkbrc', '--group', 'Layout', '--key', 'LayoutList'], got)
+
+    def apply_hypr(self, want):
+        def got(ok, out, err):
+            try:
+                cur = json.loads(out).get('str', '').split(',')
+            except (ValueError, AttributeError):
+                return
+            if not cur or cur[0] not in self.pair or cur[0] == want:
+                return
+
+            # The config itself picks the layout (~/.config/hypr/galaxybook6/settings.lua): read it again.
+            # reload, not eval: other programs learn about new layouts from the configreloaded event.
+            def devs(ok, out, err):
+                try:
+                    kb = next(k for k in json.loads(out)['keyboards'] if k.get('main'))
+                    idx = kb.get('active_layout_index', 0)
+                except (ValueError, KeyError, TypeError, StopIteration):
+                    idx = 0
+                run(['hyprctl', 'reload'], lambda *a: run(['hyprctl', 'switchxkblayout', 'all', str(idx)]))
+            run(['hyprctl', '-j', 'devices'], devs)
+        run(['hyprctl', '-j', 'getoption', 'input:kb_layout'], got)
+
+
+class App:
+    def __init__(self):
+        self.loop = GLib.MainLoop()
+        self.conf = {'kbd_auto': False, 'kbd_dark': 2, 'kbd_light': 20, 'kbd_levels': [3, 2, 0], 'kbd_ver': 2, 'kbd_mode': 'two', 'kbd_m_dark': 2, 'kbd_m_lamp': 5, 'kbd_m_light': 20, 'kbd_m_levels': [3, 2, 1, 0], 'kbd_off': 10, 'power_key': 'lock', 'vrr': None, 'vrr_monitors': ['laptop'], 'hz': None, 'bright_auto': False, 'bright_shift': 0, 'bright_ver': 2, 'layout_internal': '', 'layout_external': '', 'layout_ignore': [], 'awake_screen_off': False, 'awake_lid': False}
+        try:
+            with open(CONF) as f:
+                got = json.load(f)
+            self.conf.update({k: got[k] for k in self.conf if k in got})
+            if got.get('kbd_ver') != 2:             # new default levels
+                self.conf.update(kbd_ver=2, kbd_levels=[3, 2, 0])
+            if got.get('bright_ver') != 2:           # the correction of older versions had crept in by itself, nobody chose it
+                self.conf.update(bright_ver=2, bright_shift=0)
+        except (OSError, ValueError, TypeError):
+            pass
+        self.sys, self.ses = Bus(Gio.BusType.SYSTEM), Bus(Gio.BusType.SESSION)
+        self.ids, self.items, self.rev, self.built, self.pending = {}, {}, 1, 0, 0
+        self.screen, self.light = Screen(self.conf), Light(self.sys)
+        self.profile = Profile(self)
+        self.kbd, self.bright = KbdAuto(self), AutoBright(self)
+        self.awake = Awake(self)
+        self.light.watch = [self.kbd.apply, self.bright.apply]
+        self.light.start()
+        info = Gio.DBusNodeInfo.new_for_xml(XML)
+        for path, i in (('/StatusNotifierItem', 0), ('/MenuBar', 1)):
+            self.ses.c.register_object(path, info.interfaces[i], self.method, self.prop, None)
+        # Noctalia orders tray icons by their bus name (as text): ":1.NN" for most programs, then
+        # org.kde.StatusNotifierItem-<pid>-N. With "-zz-" Galaxy Book is always the last one.
+        # Plasma orders by Category and Title, the name does not matter there.
+        self.name = f'org.kde.StatusNotifierItem-zz-galaxybook6-{os.getpid()}'
+        Gio.bus_own_name_on_connection(self.ses.c, self.name, Gio.BusNameOwnerFlags.NONE, None, None)
+        Gio.bus_watch_name(Gio.BusType.SESSION, 'org.kde.StatusNotifierWatcher', Gio.BusNameWatcherFlags.NONE,
+                           lambda *a: self.ses.call('org.kde.StatusNotifierWatcher', '/StatusNotifierWatcher',
+                                                    'org.kde.StatusNotifierWatcher', 'RegisterStatusNotifierItem', V('(s)', (self.name,))), None)
+        self.screen.refresh(self.restore)
+        self._reapply = 0
+        self.kbdlayout = KbdLayout(self, self.screen.kind)
+        if self.screen.kind == 'hypr':
+            self.watch_hypr()
+
+    def watch_hypr(self):
+        """Monitor tools and "hyprctl reload" read the Hyprland config again, and the rate of the built-in screen
+        goes back to what is written there. We listen to Hyprland events and bring the menu choice back."""
+        sock = os.path.join(os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}'), 'hypr',
+                            os.environ.get('HYPRLAND_INSTANCE_SIGNATURE', ''), '.socket2.sock')
+        try:
+            self._hypr = Gio.SocketClient().connect(Gio.UnixSocketAddress.new(sock), None)
+        except GLib.Error:
+            return
+        stream = Gio.DataInputStream.new(self._hypr.get_input_stream())
+
+        def line(st, res):
+            try:
+                text, _ = st.read_line_finish_utf8(res)
+            except GLib.Error:
+                text = None
+            if text is None:                       # Hyprland has gone
+                return
+            if text.startswith(('configreloaded>>', 'monitoradded>>', 'monitoraddedv2>>')):
+                if self._reapply:
+                    GLib.source_remove(self._reapply)
+                self._reapply = GLib.timeout_add(800, self.reapply_screen)
+            elif text.startswith('activelayout>>'):
+                self.sync_layout(text[14:])
+            st.read_line_async(GLib.PRIORITY_DEFAULT, None, line)
+        stream.read_line_async(GLib.PRIORITY_DEFAULT, None, line)
+
+    def sync_layout(self, data):
+        """In Hyprland each keyboard has its own layout. Alt+Shift (XKB) changes it only on the keyboard where it was pressed,
+        so the same layout number is set on the others. Our own changes cause events with the same
+        number, and those are ignored: no loop."""
+        def done(ok, out, err):
+            try:
+                kbs = [k for k in json.loads(out)['keyboards'] if ',' in (k.get('layout') or '')]
+            except (ValueError, KeyError, TypeError):
+                return
+            src = next((k for k in kbs if data.startswith(k['name'] + ',')), None)
+            if src is None:
+                return
+            idx = src.get('active_layout_index')
+            if isinstance(idx, int) and any(k.get('active_layout_index') != idx for k in kbs):
+                run(['hyprctl', 'switchxkblayout', 'all', str(idx)])
+        run(['hyprctl', '-j', 'devices'], done)
+
+    def reapply_screen(self):
+        """A rule is sent only if the screen is on and differs from the choice: no needless redraws and no loops."""
+        self._reapply = 0
+        if self.screen.kind == 'hypr' and not hypr_ready():
+            self._reapply = GLib.timeout_add(1000, self.reapply_screen)
+            return False
+        s, c = self.screen, self.conf
+
+        def check():
+            m = s.mon if s.res else None
+            if not m:
+                return self.changed()
+            hz = c['hz'] if c['hz'] in s.rates else None
+            if hz and s.hz != hz:
+                s.hypr_rule(hz, lambda *a: s.refresh(self.changed))
+            else:
+                self.changed()
+        s.refresh(check, always=True)
+        return False
+
+    def restore(self):
+        # KWin remembers the screen settings itself; Hyprland and Mango do not.
+        s, c = self.screen, self.conf
+        again = lambda *a: s.refresh(self.changed)
+        if s.kind == 'hypr' and s.res and c['hz'] in s.rates and s.hz != c['hz']:
+            s.hypr_rule(c['hz'], again)
+        elif s.kind == 'kde' and s.auto:             # ours replaces the automatic brightness of KWin, so that the two do not fight
+            s.set_auto(False, again)
+            self.save(bright_auto=True)
+            self.bright.apply()
+        elif s.kind == 'wlr':
+            if c['vrr'] is not None and s.vrr not in (None, int(c['vrr'])):
+                s.set_vrr(int(c['vrr']), again)
+            if c['hz'] in s.rates and s.hz != c['hz']:
+                s.set_hz(c['hz'], again)
+        self.changed()
+
+    def icon(self):
+        return 'galaxybook6-tray-awake' if self.awake.active() else 'galaxybook6-tray'
+
+    def set_icon(self):
+        self.ses.c.emit_signal(None, '/StatusNotifierItem', 'org.kde.StatusNotifierItem', 'NewIcon', None)
+        self.ses.c.emit_signal(None, '/StatusNotifierItem', 'org.kde.StatusNotifierItem', 'NewToolTip', None)
+        self.changed()
+
+    def save(self, **kw):
+        self.conf.update(kw)
+        os.makedirs(os.path.dirname(CONF), exist_ok=True)
+        with open(CONF + '.tmp', 'w') as f:
+            json.dump(self.conf, f, indent=1)
+        os.replace(CONF + '.tmp', CONF)
+
+    def error(self, text):
+        self.ses.call('org.freedesktop.Notifications', '/org/freedesktop/Notifications', 'org.freedesktop.Notifications', 'Notify',
+                      V('(susssasa{sv}i)', ('Galaxy Book', 0, 'galaxybook6-tray', 'Galaxy Book', text, [], {}, 6000)))
+
+    def helper(self, *args):
+        def done(ok, out, err):
+            if not ok and 'dismissed' not in err and 'Not authorized' not in err:
+                self.error(tr('Failed: ', 'Не получилось: ') + (err.strip() or tr('unknown error', 'неизвестная ошибка')))
+            self.changed()
+        run(['pkexec', HELPER, *args], done)
+
+    # ---- menu contents
+    def build(self):
+        """The item tree: (key, label, properties, action, children)."""
+        def item(key, label, act=None, on=None, radio=False, enabled=True, kids=None):
+            p = {'label': V('s', label.replace('_', '__')), 'enabled': V('b', bool(enabled))}
+            if on is not None:
+                p['toggle-type'], p['toggle-state'] = V('s', 'radio' if radio else 'checkmark'), V('i', int(bool(on)))
+            if kids:
+                p['children-display'] = V('s', 'submenu')
+            return key, p, act, kids or []
+
+        def sep(k):
+            return k, {'type': V('s', 'separator')}, None, []
+
+        v, k, c, light = self.screen, self.kbd, self.conf, self.light
+        match, levels = c['kbd_mode'] == 'match', c[k.mode()[1]]
+        km = 'match' if match else 'two'
+        mode = self.profile.active()
+        lim = next(filter(None, map(read, sorted(glob.glob('/sys/class/power_supply/BAT*/charge_control_end_threshold')))), None)
+        usb, lid = read(FW + 'usb_charging/current_value'), read(FW + 'power_on_lid_open/current_value')
+        cam = self.ses.call('org.freedesktop.systemd1', '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager', 'GetUnitFileState', V('(s)', (VCAM,)))
+        fk = os.path.exists(FNKEY)
+        try:
+            mic_on = subprocess.run(['wpctl', 'get-volume', '@DEFAULT_AUDIO_SOURCE@'], capture_output=True, text=True, timeout=2).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            mic_on = ''
+        mic_on = None if not mic_on else 'MUTED' not in mic_on
+        cam_on = not os.path.exists('/run/galaxybook6-camera-blocked')
+        def unit(bus, name):
+            try:
+                return subprocess.run(['systemctl', *(['--user'] if bus == 'user' else []), 'is-' + ('enabled' if bus == 'user' else 'active'), name],
+                                      capture_output=True, text=True, timeout=2).stdout.strip()
+            except (OSError, subprocess.TimeoutExpired):
+                return ''
+        as_have = os.path.exists('/usr/lib/systemd/user/' + ASCROLL)
+        as_on = as_have and unit('user', ASCROLL) == 'enabled'
+        as_mode = toml_get(ASET, 'mode') or 'hold_progressive'
+        mx = toml_get(ASET, 'max_speed_detents_per_second')
+        as_speed = next((k for k, v in SPEEDS.items() if mx and abs(float(mx) - v['max_speed_detents_per_second']) < 0.01), 'custom')
+        head, spent, use, idle = rtx()
+        block, steps, claude = sleep_blockers(self.sys, self.ses) if self.screen.kind == 'hypr' else ([], None, False)
+        nosleep = steps is not None and not any(n == 'lock-and-suspend' for n, _ in steps)
+        stepname = {'lock': tr('Lock', 'Блокировка'), 'screen-off': tr('Screen off', 'Экран гаснет'), 'lock-and-suspend': tr('Sleep', 'Сон')}
+        lux = tr(f'now {light.lux:.0f} lx', f'сейчас {light.lux:.0f} лк') if light.lux is not None and light.users else ''
+        self.bright.learn_kde()
+        bright = light.have and c['bright_auto']
+        shift = lambda n: tr('none', 'нет') if n == 0 else f'{n:+d}%'.replace('-', '−')
+        if not light.have:
+            kn = tr('light sensor not found', 'датчик освещённости не найден')
+        elif not c['kbd_auto']:
+            kn = tr('off', 'выключена')
+        else:
+            kn = lux or tr('waiting for the sensor', 'жду датчик')
+            if k.zone is not None:
+                kn += ': ' + {'dark': tr('dark', 'темно'), 'dim': tr('dim', 'полумрак'), 'light': tr('light', 'светло'), 'lamp': tr('lamp', 'лампа'), 'bright': tr('bright', 'ярко')}[k.mode()[2][k.zone]] + (tr(f', level {k.level()}', f', уровень {k.level()}') if k.level() else tr(', off', ', выключена'))
+        lap = v.vrr == 1 and (v.kind != 'hypr' or 'laptop' in c['vrr_monitors'])      # VRR always, on the laptop screen
+        out = [
+            item('vrr', 'VRR: ' + (tr('unavailable', 'недоступен') if v.vrr is None else (tr('off', 'выключен'), tr('always', 'всегда'), tr('fullscreen apps only', 'только для программ на весь экран'))[v.vrr]), enabled=v.vrr is not None, kids=[
+                item(f'vrr{n}', t, lambda n=n: self.screen_set(v.set_vrr, n, 'vrr'), v.vrr == n, True)
+                for n, t in ((1, tr('Always', 'Всегда')), (2, tr('Fullscreen apps only', 'Только для программ на весь экран')), (0, tr('Off', 'Выключен'))) if n < 2 or v.kind != 'wlr']),
+            *([item('vrr_m', tr('VRR monitors: ', 'Мониторы с VRR: ') + (', '.join('Laptop' if x == 'laptop' else x for x in c['vrr_monitors']) or tr('none', 'нет')), enabled=v.vrr is not None, kids=[
+                item(f'vrr_m_{x}', 'Laptop' if x == 'laptop' else x, lambda x=x: self.vrr_mon(x), x in c['vrr_monitors'])
+                for x in dict.fromkeys(['laptop', *v.ext, *c['vrr_monitors']])])] if v.kind == 'hypr' else []),
+            item('hz', tr('Refresh rate: ', 'Частота экрана: ') + (tr('unavailable', 'недоступна') if not v.hz else tr(f'30–{v.hz} Hz, follows motion', f'30–{v.hz} Гц, по движению') if lap else tr(f'{v.hz} Hz', f'{v.hz} Гц')), enabled=len(v.rates) > 1, kids=[
+                item(f'hz{r}', (tr(f'30–{r} Hz', f'30–{r} Гц') if lap else tr(f'{r} Hz', f'{r} Гц')) + t, lambda r=r: self.screen_set(v.set_hz, r, 'hz'), v.hz == r, True)
+                for r, t in ((r, {120: tr(' — smoothest', ' — самый плавный'), 60: tr(' — saves power', ' — экономнее'), 48: tr(' — 24 fps movies, cursor is noticeably less smooth', ' — кино 24 к/с, курсор заметно менее плавный')}.get(r, '')) for r in v.rates)]),
+            sep('s0'),
+            item('bright', tr('Automatic screen brightness', 'Автояркость экрана'), self.do_bright, bright, enabled=light.have and self.bright.dir),
+            item('bright_note', '    ' + (tr('light sensor not found', 'датчик освещённости не найден') if not light.have else lux or tr('waiting for the sensor', 'жду датчик') if bright else tr('off', 'выключена')), enabled=False),
+            item('bright_l', tr('Brightness correction: ', 'Поправка яркости: ') + shift(c['bright_shift']), enabled=bright, kids=[
+                item('bright_l0', tr('Reset correction to 0', 'Сбросить поправку на 0'), lambda: self.bright.retune(0), enabled=c['bright_shift'] != 0), sep('bright_ls'),
+                *[item(f'bright_l{n}', shift(n), lambda n=n: self.bright.retune(n), n == c['bright_shift'], True) for n in (30, 20, 10, -10, -20, -30)],
+                sep('bright_lt'), item('bright_ln', tr('It also follows the brightness keys and slider', 'Клавиши и ползунок яркости тоже её меняют'), enabled=False)]),
+            sep('s1'),
+            item('m', tr('Performance mode', 'Режим производительности'), enabled=False),
+            *[item('m_' + m, t, lambda m=m: self.profile.set(m), m == mode, True, mode is not None)
+              for m, t in (('quiet', tr('Quiet', 'Тихий')), ('balanced', tr('Balanced', 'Сбалансированный')), ('performance', tr('Performance', 'Производительность')))],
+            sep('s2'),
+            item('kbd', tr('Automatic keyboard backlight', 'Автоподсветка клавиатуры'), self.do_kbd, c['kbd_auto'] and light.have, enabled=light.have),
+            item('kbd_note', '    ' + kn, enabled=False),
+            item('kbd_m', tr('Backlight mode: ', 'Режим подсветки: ') + (tr('Match light', 'По свету') if match else tr('Two levels', 'Два уровня')), enabled=light.have, kids=[
+                item('kbd_m_two', tr('Two levels — dark, dim light', 'Два уровня — темнота, полумрак'), lambda: (self.save(kbd_mode='two'), k.retune()), not match, True),
+                item('kbd_m_match', tr('Match light — dark, dim light, lamp', 'По свету — темнота, полумрак, лампа'), lambda: (self.save(kbd_mode='match'), k.retune()), match, True)]),
+            item('kbd_s', tr('Keyboard backlight levels', 'Уровни подсветки клавиатуры'), enabled=light.have, kids=[
+                # only what belongs to the chosen mode. The level in the brightest light is always Fn+F9, it is not listed here.
+                # Keys carry the mode name: rows of different modes get different numbers, an old copy of the menu cannot hit a wrong setting.
+                *[item(f'kbd_{km}_z{z}', name + ': ' + (tr(f'level {levels[z]}', f'уровень {levels[z]}') if levels[z] else tr('off', 'выключена')), kids=[
+                    item(f'kbd_{km}_z{z}_{n}', tr(f'Level {n}', f'Уровень {n}') if n else tr('Off', 'Выключена'), lambda z=z, n=n, km=km: self.do_kbd_level(km, z, n), n == levels[z], True) for n in (0, 1, 2, 3)])
+                  for z, name in enumerate((tr('In the dark', 'В темноте'), tr('In dim light', 'В полумраке'), *((tr('By a lamp', 'При лампе'),) if match else ())))],
+                sep('kbd_ss'),
+                # limits go up: a value past its neighbour cannot be chosen
+                *[item(f'kbd_{km}_e{i}', en + tr(f' {c[key]} lx', f' {c[key]} лк'), kids=[
+                    item(f'kbd_{km}_e{i}_{t}', tr(f'{t} lx', f'{t} лк'), lambda key=key, t=t: (self.save(**{key: t}), k.retune()), t == c[key], True,
+                         enabled=(i == 0 or t > c[keys[i - 1]]) and (i == len(keys) - 1 or t < c[keys[i + 1]])) for t in values])
+                  for keys in [k.mode()[0]] for i, (key, en, values) in enumerate(zip(keys, *(
+                      ((tr('Dark: below', 'Темно: меньше'), tr('Lamp: above', 'Лампа: больше'), tr('Bright: above', 'Ярко: больше')), (DARK, LAMP, BRIGHT)) if match else
+                      ((tr('Dark: below', 'Темно: меньше'), tr('Light: above', 'Светло: больше')), (DARK, (5, *BRIGHT))))))],
+                item('kbd_o', tr('Off when not typing: ', 'Гаснет без набора: ') + (tr(f'after {c["kbd_off"]} s', f'через {c["kbd_off"]} с') if c['kbd_off'] else tr('never', 'никогда')), kids=[
+                    item(f'kbd_o{t}', tr(f'After {t} s', f'Через {t} с') if t else tr('Never', 'Никогда'), lambda t=t: (self.save(kbd_off=t), k.drop('quiet'), k.retune()), t == c['kbd_off'], True) for t in QUIET])]),
+            sep('s3'),
+            item('lim', tr(f'Charge limit: {lim or "?"}%', f'Лимит заряда: {lim or "?"}%'), enabled=lim is not None, kids=[
+                item(f'lim{n}', f'{n}%' + t, lambda n=n: self.helper('charge-limit', str(n)), str(n) == lim, True)
+                for n, t in ((80, tr(' — best for the battery', ' — бережёт батарею')), (90, ''), (100, tr(' — full charge', ' — полный заряд')))]),
+            item('usb', tr('USB charging while the laptop is off', 'Зарядка по USB при выключенном ноутбуке'), lambda: self.helper('usb-charging', str(int(usb != '1'))), usb == '1', enabled=usb is not None),
+            item('lid', tr('Turn on when the lid opens', 'Включать при открытии крышки'), lambda: self.helper('lid-power-on', str(int(lid != '1'))), lid == '1', enabled=lid is not None),
+            *([item('pk', tr('Power button: ', 'Кнопка питания: ') + {'lock': tr('lock', 'блокировка'), 'sleep': tr('sleep', 'сон')}.get(c['power_key'], tr('nothing', 'ничего')), kids=[
+                *[item('pk_' + a, t, (lambda a=a: (self.save(power_key=a), self.changed())), c['power_key'] == a, True)
+                  for a, t in (('lock', tr('Lock', 'Блокировка')), ('sleep', tr('Sleep', 'Сон')), ('nothing', tr('Nothing', 'Ничего')))],
+                sep('pk_s'), item('pk_h', tr('Hold for 5 seconds to shut down', 'Удержание 5 секунд выключает'), enabled=False)])] if self.screen.kind == 'hypr' else []),
+            sep('s4'),
+            item('fk_mic', tr('Microphone (Fn+F10)', 'Микрофон (Fn+F10)'), lambda: self.do_fnkey('mic'), mic_on, enabled=fk and mic_on is not None),
+            item('fk_cam', tr('Camera (Fn+F11)', 'Камера (Fn+F11)'), lambda: self.do_fnkey('cam'), cam_on, enabled=fk),
+            item('as', tr('Autoscroll', 'Автоскролл') + (tr(': on', ': включён') if as_on else tr(': off', ': выключен')), enabled=as_have, kids=[
+                item('as_on', tr('On', 'Включён'), lambda: self.do_autoscroll(not as_on), as_on),
+                item('as_sp', tr('Speed: ', 'Скорость: ') + {'slow': tr('slow', 'медленно'), 'normal': tr('normal', 'обычно'), 'fast': tr('fast', 'быстро')}.get(as_speed, tr('custom', 'своя')), kids=[
+                    *[item('as_sp_' + k, t, (lambda k=k: self.do_as_speed(k)), as_speed == k, True)
+                      for k, t in (('slow', tr('Slow', 'Медленно')), ('normal', tr('Normal', 'Обычно')), ('fast', tr('Fast', 'Быстро')))]]),
+                item('as_m_hold', tr('Hold the wheel', 'Удержанием колёсика'), lambda: self.do_as_mode('hold_progressive'), as_mode != 'toggle_progressive', True),
+                item('as_m_tog', tr('Click, like in Windows (wheel won’t open links)', 'Нажатием, как в Windows (колесо не откроет ссылки)'),
+                     lambda: self.do_as_mode('toggle_progressive'), as_mode == 'toggle_progressive', True),
+                # Hyprland: the cursor turns into a direction arrow while scrolling (not possible in Plasma)
+                *([item('as_cur', tr('Arrow cursor shows the direction', 'Курсор-стрелка направления'), self.do_as_cursor,
+                        toml_get(ASET, 'cursor_arrow') != 'false')] if self.screen.kind == 'hypr' else [])]),
+            item('aw', tr('Stay awake', 'Не спать') + (': ' + self.awake.left() if self.awake.active() else ''), kids=[
+                *[item('aw_' + str(m), t, (lambda m=m: self.awake.start(m)), None)
+                  for m, t in ((30, tr('30 minutes', '30 минут')), (60, tr('1 hour', '1 час')), (120, tr('2 hours', '2 часа')), (240, tr('4 hours', '4 часа')), (0, tr('Until I turn it off', 'Пока не выключу')))],
+                item('aw_custom', tr('Custom time…', 'Своё время…'), self.awake.custom),
+                *([item('aw_off', tr('Turn off', 'Выключить'), lambda: self.awake.stop())] if self.awake.active() else []),
+                item('aw_scr', tr('Screen may turn off', 'Экран может гаснуть'), lambda: self.do_awake_opt('awake_screen_off'), self.conf['awake_screen_off']),
+                item('aw_lid', tr('Stay awake with the lid closed', 'Не спать с закрытой крышкой'), lambda: self.do_awake_opt('awake_lid'), self.conf['awake_lid'])]),
+            *([item('slp', tr('Can go to sleep: ', 'Может уснуть: ') + (tr('no', 'нет') if block or nosleep else tr('yes', 'да')), kids=[
+                *([item('slp_c', tr('Sleep is turned off in Settings > Power > Idle', 'Сон выключен в Settings > Power > Idle'), enabled=False)] if nosleep else []),
+                *([item('slp_h', tr('Keeping it awake now:', 'Сейчас мешают уснуть:'), enabled=False)] if block else []),
+                *[item(f'slp_{n}', '    ' + who + (f': {why}' if why else ''), enabled=False) for n, (who, why) in enumerate(block)],
+                *([item('slp_0', tr('Nothing is keeping it awake', 'Никто не мешает'), enabled=False)] if not block and not nosleep else []),
+                *([item('slp_cl', tr('Claude asks to stay awake (ignored)', 'Claude просит не спать (не в счёт)'), enabled=False)] if claude else []),
+                *[item('slp_t' + n, f'{stepname[n]}: ' + (tr(f'{t // 60} min', f'{t // 60} мин') if t % 60 == 0 else tr(f'{t} s', f'{t} с')), enabled=False) for n, t in steps or []],
+                item('slp_set', tr('Change times…', 'Изменить время…'), lambda: subprocess.Popen(['noctalia', 'msg', 'settings-open', 'power']))])]
+              if self.screen.kind == 'hypr' else []),
+            item('cam', tr('Virtual camera', 'Виртуальная камера'), lambda: self.do_cam(cam != 'enabled'), cam == 'enabled', enabled=cam is not None),
+            sep('s5'),
+            item('rtx', head, kids=[
+                item('rtx_t', spent or tr('no data', 'нет данных'), enabled=False),
+                item('rtx_h', tr('Can wake the card:', 'Могут разбудить карту:'), enabled=False), *[item('rtx_u' + n, '    ' + n, enabled=False) for n in use or [tr('nothing', 'никто')]],
+                *([item('rtx_i', tr('Only opened the node, do not wake it:', 'Только открыли узел, не будят:'), enabled=False)] if idle else []), *[item('rtx_i' + n, '    ' + n, enabled=False) for n in idle]]),
+        ]
+        self.items = {0: ({'children-display': V('s', 'submenu')}, None, [])}
+
+        def add(parent, lst):
+            for key, p, act, kids in lst:
+                i = self.ids.setdefault(key, len(self.ids) + 1)
+                self.items[i] = (p, act, [])
+                self.items[parent][2].append(i)
+                add(i, kids)
+        add(0, out)
+        self.built = time.monotonic()
+
+    def screen_set(self, fn, val, key=None):
+        def done(ok, out, err):
+            if not ok:
+                self.error(tr('Could not change the screen setting: ', 'Не удалось изменить настройку экрана: ') + (err or out).strip()[:200])
+            elif key and self.screen.kind != 'kde':
+                self.save(**{key: val})
+            GLib.timeout_add(600, lambda: (self.screen.refresh(self.changed), self.changed(), False)[2])
+        if key == 'vrr' and self.screen.kind == 'hypr':          # vrr.lua reads the choice from the file: write it first
+            self.save(vrr=val)
+        fn(val, done)
+
+    def vrr_mon(self, name):
+        on = self.conf['vrr_monitors']
+        self.save(vrr_monitors=[x for x in on if x != name] if name in on else [*on, name])
+        self.screen_set(lambda n, done: self.screen.hypr_vrr(done), None)
+
+    def do_bright(self):
+        self.save(bright_auto=not self.conf['bright_auto'])
+        if self.screen.kind == 'kde' and self.screen.auto:
+            self.screen_set(self.screen.set_auto, False)
+        self.bright.apply()
+
+    def do_kbd(self):
+        self.save(kbd_auto=not self.conf['kbd_auto'])
+        self.kbd.apply()
+
+    def do_kbd_level(self, mode, zone, n):
+        name = self.kbd.MODES[mode][1]
+        levels = list(self.conf[name])
+        levels[zone] = n
+        self.save(**{name: levels})
+        self.kbd.touch()
+        self.changed()
+
+    def do_cam(self, on):
+        run(['systemctl', '--user', 'enable' if on else 'disable', '--now', VCAM],
+            lambda ok, out, err: (ok or self.error(tr('Camera: ', 'Камера: ') + err.strip()[:200]), self.changed()))
+
+    def do_autoscroll(self, on):
+        run(['systemctl', '--user', 'enable' if on else 'disable', '--now', ASCROLL],
+            lambda ok, out, err: (ok or self.error(tr('Autoscroll: ', 'Автоскролл: ') + err.strip()[:200]), self.changed()))
+
+    def do_as_speed(self, k):
+        if not toml_set(ASET, SPEEDS[k]):
+            self.error(tr('Autoscroll: missing ', 'Автоскролл: нет ') + ASET)
+        self.changed()
+
+    def do_as_mode(self, mode):
+        if not toml_set(ASET, {'mode': mode}):
+            self.error(tr('Autoscroll: missing ', 'Автоскролл: нет ') + ASET)
+        self.changed()
+
+    def do_as_cursor(self):
+        if not toml_set(ASET, {'cursor_arrow': toml_get(ASET, 'cursor_arrow') == 'false'}):
+            self.error(tr('Autoscroll: missing ', 'Автоскролл: нет ') + ASET)
+        self.changed()
+
+    def do_awake_opt(self, key):
+        self.save(**{key: not self.conf[key]})
+        self.awake.what = 'x'          # make the inhibitor again with the new flags
+        self.awake.apply()
+        self.changed()
+
+    def do_fnkey(self, what):
+        run([FNKEY, what, 'toggle'], lambda ok, out, err: (ok or self.error(err.strip()[:200] or tr('failed', 'не удалось')), self.changed()))
+
+    def changed(self):
+        """Tell the tray about new contents (at most every 150 ms)."""
+        def fire():
+            self.pending, self.built = 0, 0
+            self.rev += 1
+            old = {i: kids for i, (_, _, kids) in self.items.items()}
+            self.build()
+            # On LayoutUpdated(0) Plasma reads only the top level again: the marks of nested lists are sent separately.
+            # Noctalia only forgets the menu on it and reads it on the next signal, which comes second.
+            self.ses.c.emit_signal(None, '/MenuBar', 'com.canonical.dbusmenu', 'LayoutUpdated', V('(ui)', (self.rev, 0)))
+            for i, (_, _, kids) in self.items.items():       # the rows of a list changed (another light mode)
+                if i and i in old and old[i] != kids:
+                    self.ses.c.emit_signal(None, '/MenuBar', 'com.canonical.dbusmenu', 'LayoutUpdated', V('(ui)', (self.rev, i)))
+            marks = [(i, p) for i, (p, _, _) in self.items.items() if 'toggle-type' in p or 'children-display' in p]
+            self.ses.c.emit_signal(None, '/MenuBar', 'com.canonical.dbusmenu', 'ItemsPropertiesUpdated', V('(a(ia{sv})a(ias))', (marks, [])))
+            return False
+        if not self.pending:
+            self.pending = GLib.timeout_add(150, fire)
+
+    # ---- D-Bus ----
+    def layout(self, i, depth, names):
+        p, _, kids = self.items[i]
+        sub = [] if depth == 0 else [V('(ia{sv}av)', self.layout(k, depth - 1, names)) for k in kids]
+        return i, {k: v for k, v in p.items() if not names or k in names}, sub
+
+    def fresh(self, age=1.0):
+        if not self.items or time.monotonic() - self.built > age:
+            self.build()
+
+    def event(self, i, kind):
+        if i not in self.items:
+            return False
+        if kind == 'clicked' and self.items[i][1]:
+            # changed() is always needed: the tray flips the clicked item itself and waits for the true state.
+            GLib.idle_add(lambda act=self.items[i][1]: (act(), self.changed(), False)[2])
+        return True
+
+    def method(self, conn, sender, path, iface, name, args, inv):
+        a = args.unpack()
+        try:
+            if name == 'GetLayout':
+                self.fresh()
+                if a[0] not in self.items:
+                    return inv.return_dbus_error('com.canonical.dbusmenu.Error', 'no such item')
+                return inv.return_value(V('(u(ia{sv}av))', (self.rev, self.layout(*a))))
+            if name == 'AboutToShow':
+                if a[0] == 0:
+                    self.build()
+                    self.rev += 1
+                    self.screen.refresh(self.changed)
+                return inv.return_value(V('(b)', (True,)))       # nested lists are read again on opening too
+            if name == 'AboutToShowGroup':
+                self.build()
+                return inv.return_value(V('(aiai)', ([i for i in a[0] if i in self.items], [i for i in a[0] if i not in self.items])))
+            if name in ('Activate', 'SecondaryActivate') and path == '/StatusNotifierItem':
+                # The icon is a menu only (ItemIsMenu). On a left click Noctalia calls Activate and opens the menu
+                # only if Activate is not supported. With ItemIsMenu Plasma opens the menu itself.
+                return inv.return_dbus_error('org.freedesktop.DBus.Error.UnknownMethod', 'ItemIsMenu: menu only')
+            self.fresh(60)
+            if name == 'GetGroupProperties':
+                r = [(i, self.layout(i, 0, a[1])[1]) for i in (a[0] or list(self.items)) if i in self.items]
+                return inv.return_value(V('(a(ia{sv}))', (r,)))
+            if name == 'GetProperty':
+                p = self.items.get(a[0], ({},))[0].get(a[1])
+                return inv.return_value(V('(v)', (p or V('s', ''),)))
+            if name == 'Event':
+                self.event(a[0], a[1])
+            elif name == 'EventGroup':
+                return inv.return_value(V('(ai)', ([e[0] for e in a[0] if not self.event(e[0], e[1])],)))
+            inv.return_value(None)
+        except Exception as e:                     # a menu error must not crash the program
+            print(f'{name}: {e!r}', file=sys.stderr)
+            inv.return_dbus_error('org.galaxybook6.Tray.Error', repr(e))
+
+    def prop(self, conn, sender, path, iface, name):
+        if iface == 'com.canonical.dbusmenu':
+            return {'Version': V('u', 3), 'TextDirection': V('s', 'ltr'), 'Status': V('s', 'normal'), 'IconThemePath': V('as', [])}[name]
+        return {'Category': V('s', 'Hardware'), 'Id': V('s', 'galaxybook6-tray'), 'Title': V('s', 'Galaxy Book'),
+                'Status': V('s', 'Active'), 'IconName': V('s', self.icon()), 'IconThemePath': V('s', ''),
+                'ToolTip': V('(sa(iiay)ss)', ('', [], 'Galaxy Book', tr('Stay awake: ', 'Не спать: ') + self.awake.left() if self.awake.active() else tr('Laptop settings', 'Настройки ноутбука'))),
+                'ItemIsMenu': V('b', True), 'Menu': V('o', '/MenuBar')}[name]
+
+
+def main():
+    # One instance per session: if the name is taken, leave quietly.
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    r = bus.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'RequestName',
+                      V('(su)', ('org.galaxybook6.Tray', 4)), None, 0, -1, None).unpack()[0]
+    if r != 1:
+        return
+    app = App()
+    for s in (2, 15):
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, s, lambda: app.loop.quit())
+    app.loop.run()
+
+
+if __name__ == '__main__':
+    main()

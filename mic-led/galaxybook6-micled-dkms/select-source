@@ -1,0 +1,11 @@
+#!/bin/sh
+# DKMS PRE_BUILD: choose the driver source for this kernel series (6.18, 7.3 or 7.4); otherwise fail,
+# so the stock samsung-galaxybook stays in use.
+set -e
+case "$1" in
+  6.18.*) s=6.18 ;;
+  7.3.*)  s=7.3 ;;
+  7.4.*)  s=7.4 ;;
+  *) echo "galaxybook6-micled: no source for kernel $1, the stock driver will be used" >&2; exit 1 ;;
+esac
+cp "src/$s/samsung-galaxybook.c" "src/$s/firmware_attributes_class.h" .

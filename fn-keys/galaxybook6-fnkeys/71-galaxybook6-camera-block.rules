@@ -1,0 +1,11 @@
+# galaxybook6-fnkeys: the built-in camera is off (Fn+F11 or the Galaxy Book menu). While the flag exists, the devices of
+# the built-in camera (IPU7 0000:00:05.0, sensor SSLC2000) and the virtual "Galaxy Book Camera" are open to nobody but
+# root, and logind gives no ACL for them. USB cameras are not affected.
+SUBSYSTEM!="video4linux|media", GOTO="gb6_cam_end"
+TEST!="/run/galaxybook6-camera-blocked", GOTO="gb6_cam_end"
+DEVPATH=="*/0000:00:05.0/*|*/i2c-SSLC2000:00/*", GOTO="gb6_cam_block"
+SUBSYSTEM=="video4linux", ATTR{name}=="Galaxy Book Camera", GOTO="gb6_cam_block"
+GOTO="gb6_cam_end"
+LABEL="gb6_cam_block"
+MODE="0000", TAG-="uaccess"
+LABEL="gb6_cam_end"

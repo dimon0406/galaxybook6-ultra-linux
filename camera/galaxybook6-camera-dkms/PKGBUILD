@@ -1,0 +1,95 @@
+# SC200PC (SSLC2000) front camera of the Samsung Galaxy Book6 on Intel IPU7,
+# from https://github.com/z4ziggy/galaxybook6-camera, pinned to a reviewed commit.
+# Differences from upstream's `make install`: no network during DKMS builds
+# (ipu-bridge.c is fetched here, checksum-verified, per kernel series),
+# WirePlumber hides the raw IPU7 nodes, and a
+# pacman hook warns when an installed kernel series is not supported.
+pkgname=galaxybook6-camera-dkms
+_commit=bf3cc93b86b628ca13144ab7df8773564adb4036
+_dkmsname=galaxybook6-camera
+_dkmsver=0.1.0
+pkgver=0.1.0.gbf3cc93
+pkgrel=4
+pkgdesc="SmartSens SC200PC camera sensor driver + ipu-bridge entry for Galaxy Book6 (IPU7), DKMS"
+arch=('any')
+url="https://github.com/z4ziggy/galaxybook6-camera"
+license=('GPL-2.0-only')
+depends=('dkms' 'libcamera' 'libcamera-ipa' 'pipewire-libcamera' 'wireplumber')
+makedepends=('git')
+
+# Kernel series supported by this build: "<series>:<stable tag of ipu-bridge.c>"
+_bridges=('7.4:v7.4' '7.3:v7.3.9' '6.18:v6.18.68')
+_kurl='https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/plain/drivers/media/pci/intel/ipu-bridge.c?h='
+
+source=("${_dkmsname}::git+${url}.git#commit=${_commit}"
+        "ipu-bridge-7.4.c::${_kurl}v7.4"
+        "ipu-bridge-7.3.c::${_kurl}v7.3.9"
+        "ipu-bridge-6.18.c::${_kurl}v6.18.68"
+        'Makefile.dkms'
+        'sc200pc-7.4.patch'
+        '50-galaxybook6-ipu7-hide-v4l2.conf'
+        '71-galaxybook6-camera.hook'
+        'galaxybook6-camera-check')
+sha256sums=('SKIP'
+            'a35d284828289378a14c0fb3172d59e092aec1ef5846d9b16429ea1203c10dfe'
+            'fc24c82ea16276bcb4510ad4c14095e76996092e82900771cc86ca1756cd5d55'
+            'dcfdc4233c90b6b7def76004e437d21113ca9032602c65150304fb5d26d5a924'
+            'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+
+prepare() {
+  # kernel 7.4: set_fmt and get_selection got the parameter client_info
+  patch -Np1 -d "${_dkmsname}" -i "${srcdir}/sc200pc-7.4.patch"
+  mkdir -p bridge-src
+  local b series entry
+  entry='\t/* SmartSens SC200PC (Samsung Galaxy Book6) */\n\tIPU_SENSOR_CONFIG("SSLC2000", 1, 390000000),'
+  for b in "${_bridges[@]}"; do
+    series=${b%%:*}
+    if grep -q '"SSLC2000"' "ipu-bridge-${series}.c"; then
+      cp "ipu-bridge-${series}.c" "bridge-src/ipu-bridge-${series}.c"
+    else
+      sed "s|\(ipu_supported_sensors\[\] = {\)|\1\n${entry}|" "ipu-bridge-${series}.c" \
+        > "bridge-src/ipu-bridge-${series}.c"
+    fi
+    [[ $(grep -c '"SSLC2000"' "bridge-src/ipu-bridge-${series}.c") == 1 ]] \
+      || { echo "SSLC2000 entry not applied for ${series}" >&2; return 1; }
+  done
+}
+
+package() {
+  local src="${pkgdir}/usr/src/${_dkmsname}-${_dkmsver}"
+  local series=() b
+  for b in "${_bridges[@]}"; do series+=("${b%%:*}"); done
+
+  install -Dm644 -t "${src}" "${_dkmsname}"/{sc200pc.c,regs.inc,Kbuild}
+  install -Dm644 Makefile.dkms "${src}/Makefile"
+  install -Dm644 -t "${src}/bridge-src" bridge-src/*.c
+
+  # dkms.conf: only build for supported series; others are skipped, and the
+  # pacman hook below says so
+  local re; re=$(IFS='|'; echo "${series[*]//./\\.}")
+  cat > "${src}/dkms.conf" <<CONF
+PACKAGE_NAME="${_dkmsname}"
+PACKAGE_VERSION="${_dkmsver}"
+MAKE[0]="make KVER=\${kernelver} KDIR=\${kernel_source_dir}"
+CLEAN="make clean"
+BUILT_MODULE_NAME[0]="sc200pc"
+DEST_MODULE_LOCATION[0]="/updates/dkms"
+BUILT_MODULE_NAME[1]="ipu-bridge"
+DEST_MODULE_LOCATION[1]="/updates/dkms"
+BUILD_EXCLUSIVE_KERNEL="^(${re})\\."
+AUTOINSTALL="yes"
+CONF
+
+  # Picture tuning. If ../calibration/make-calibration.py was run on your own Samsung file, its result is used;
+  # otherwise the plain tuning of the upstream project (no colour matrices).
+  local tuning="${_dkmsname}/libcamera/sc200pc.yaml"
+  [[ -f "${startdir}/sc200pc-samsung.yaml" ]] && tuning="${startdir}/sc200pc-samsung.yaml"
+  install -Dm644 "${tuning}" "${pkgdir}/usr/share/libcamera/ipa/simple/sc200pc.yaml"
+  install -Dm644 50-galaxybook6-ipu7-hide-v4l2.conf \
+    "${pkgdir}/usr/share/wireplumber/wireplumber.conf.d/50-galaxybook6-ipu7-hide-v4l2.conf"
+  install -Dm644 71-galaxybook6-camera.hook \
+    "${pkgdir}/usr/share/libalpm/hooks/71-galaxybook6-camera.hook"
+  sed -e "s/@SUPPORTED@/${series[*]}/" -e "s/@DKMSVER@/${_dkmsver}/" galaxybook6-camera-check \
+    | install -Dm755 /dev/stdin "${pkgdir}/usr/share/libalpm/scripts/galaxybook6-camera-check"
+  install -Dm644 "${_dkmsname}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

@@ -1,0 +1,342 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:28:17 +0300
+Subject: [PATCH] Software brightness for external monitors without
+ backlight/DDC (gamma multiplier, per-model persistence)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/app/application_services.cpp  |  4 ++
+ src/system/brightness_service.cpp | 99 ++++++++++++++++++++++++++++++-
+ src/system/brightness_service.h   |  4 ++
+ src/system/gamma_service.cpp      | 67 ++++++++++++++++++++-
+ src/system/gamma_service.h        | 10 ++++
+ 5 files changed, 182 insertions(+), 2 deletions(-)
+
+diff --git a/src/app/application_services.cpp b/src/app/application_services.cpp
+index 533457f..968ee70 100644
+--- a/src/app/application_services.cpp
++++ b/src/app/application_services.cpp
+@@ -1602,6 +1602,10 @@ void Application::initBrightnessAndPipewire() {
+     m_brightnessService = std::make_unique<BrightnessService>(
+         m_systemBus.get(), m_compositorPlatform, m_configService.config().brightness, m_configService.config().location
+     );
++    g_galaxybook6SoftBrightnessHook = [this](const std::string& connector, float value) {
++      m_gammaService.setSoftwareBrightness(connector, value);
++    };
++    m_brightnessService->onOutputsChanged(); // galaxybook6: apply the saved software brightness
+     m_brightnessService->setChangeCallback([this, shouldRefreshControlCenter] {
+       if (!m_brightnessService->lastChangeWasScheduled()) {
+         m_brightnessOsd.onBrightnessChanged(*m_brightnessService);
+diff --git a/src/system/brightness_service.cpp b/src/system/brightness_service.cpp
+index eb7c72f..e439b9a 100644
+--- a/src/system/brightness_service.cpp
++++ b/src/system/brightness_service.cpp
+@@ -1227,6 +1227,92 @@ struct BrightnessService::Impl {
+     scheduleDdcDetect();
+   }
+ 
++  // --- galaxybook6: software brightness ---
++  std::map<std::string, float> softStore; // key: maker + model of the monitor
++  bool softLoaded = false;
++
++  static std::filesystem::path softStorePath() {
++    const char* state = std::getenv("XDG_STATE_HOME");
++    const char* home = std::getenv("HOME");
++    std::filesystem::path base = (state != nullptr && *state != '\0') ? std::filesystem::path(state)
++                                 : std::filesystem::path(home != nullptr ? home : "") / ".local/state";
++    return base / "noctalia" / "galaxybook6-soft-brightness.conf";
++  }
++
++  void loadSoftStore() {
++    if (softLoaded) {
++      return;
++    }
++    softLoaded = true;
++    std::ifstream in(softStorePath());
++    std::string line;
++    while (std::getline(in, line)) {
++      const auto tab = line.rfind('\t');
++      if (tab == std::string::npos) {
++        continue;
++      }
++      try {
++        softStore[line.substr(0, tab)] = std::clamp(std::stof(line.substr(tab + 1)), 0.05F, 1.0F);
++      } catch (...) {
++      }
++    }
++  }
++
++  void saveSoftStore() const {
++    std::error_code ec;
++    std::filesystem::create_directories(softStorePath().parent_path(), ec);
++    std::ofstream out(softStorePath(), std::ios::trunc);
++    out << "# Noctalia (galaxybook6): software brightness of external monitors, model<TAB>0.05..1\n";
++    for (const auto& [key, value] : softStore) {
++      out << key << '\t' << std::format("{:.3f}", value) << '\n';
++    }
++  }
++
++  static std::string softKey(const WaylandOutput& output) {
++    std::string key = output.make + " " + output.model;
++    return key == " " ? output.connectorName : key;
++  }
++
++  static bool softCandidate(const WaylandOutput& output) {
++    const auto& c = output.connectorName;
++    return !(c.starts_with("eDP") || c.starts_with("LVDS") || c.starts_with("DSI")); // the laptop panel is left alone
++  }
++
++  const WaylandOutput* outputByConnector(const std::string& connector) const {
++    for (const auto& output : wayland.outputs()) {
++      if (output.done && output.connectorName == connector) {
++        return &output;
++      }
++    }
++    return nullptr;
++  }
++
++  bool setSoftBrightness(const std::string& connector, float value) {
++    const WaylandOutput* output = outputByConnector(connector);
++    if (output == nullptr || !softCandidate(*output)) {
++      return false;
++    }
++    if (std::ranges::any_of(internals, [&](const DisplayInternal& d) { return d.connectorName == connector; })) {
++      return false; // there is a real backlight or DDC, no software one needed
++    }
++    value = std::clamp(value, std::max(0.05F, activeConfig.minimumBrightness), 1.0F);
++    loadSoftStore();
++    softStore[softKey(*output)] = value;
++    saveSoftStore();
++    if (g_galaxybook6SoftBrightnessHook) {
++      g_galaxybook6SoftBrightnessHook(connector, value);
++    }
++    for (auto& pub : publicDisplays) {
++      if (pub.id == connector) {
++        pub.brightness = value;
++      }
++    }
++    if (changeCallback) {
++      changeCallback();
++    }
++    return true;
++  }
++
+   void rebuildPublic() {
+     publicDisplays.clear();
+     publicDisplays.reserve(internals.size() + wayland.outputs().size());
+@@ -1246,7 +1332,17 @@ struct BrightnessService::Impl {
+         continue;
+       }
+ 
+-      publicDisplays.push_back(disabledDisplayForOutput(output));
++      BrightnessDisplay display = disabledDisplayForOutput(output);
++      if (softCandidate(output)) { // galaxybook6
++        loadSoftStore();
++        const auto it = softStore.find(softKey(output));
++        display.controllable = true;
++        display.brightness = it != softStore.end() ? it->second : 1.0F;
++        if (g_galaxybook6SoftBrightnessHook) {
++          g_galaxybook6SoftBrightnessHook(output.connectorName, display.brightness);
++        }
++      }
++      publicDisplays.push_back(display);
+     }
+   }
+ 
+@@ -1297,6 +1393,7 @@ struct BrightnessService::Impl {
+ 
+     DisplayInternal* display = findInternal(displayId);
+     if (display == nullptr) {
++      setSoftBrightness(displayId, value); // galaxybook6
+       return;
+     }
+     setBrightness(display, value);
+diff --git a/src/system/brightness_service.h b/src/system/brightness_service.h
+index b5b4142..3145a31 100644
+--- a/src/system/brightness_service.h
++++ b/src/system/brightness_service.h
+@@ -47,6 +47,10 @@ struct BrightnessScheduleTiming {
+   std::chrono::milliseconds halfFade{std::chrono::minutes(30)};
+ };
+ 
++// galaxybook6: software brightness for external monitors without a backlight or DDC (like KWin's software brightness).
++// Set by the application: (connector, 0..1) -> GammaService::setSoftwareBrightness.
++inline std::function<void(const std::string&, float)> g_galaxybook6SoftBrightnessHook;
++
+ using BrightnessClockFn = std::function<std::chrono::system_clock::time_point()>;
+ 
+ class BrightnessService {
+diff --git a/src/system/gamma_service.cpp b/src/system/gamma_service.cpp
+index 6fbf9b4..7afe3d3 100644
+--- a/src/system/gamma_service.cpp
++++ b/src/system/gamma_service.cpp
+@@ -181,11 +181,66 @@ bool GammaService::active() const {
+ 
+ void GammaService::onOutputsChanged() {
+   if (!effectiveEnabled()) {
++    refreshSoft(); // galaxybook6
+     return;
+   }
+   apply();
+ }
+ 
++// --- galaxybook6: software brightness ---
++
++float GammaService::softFactor(const std::string& connector) const {
++  const auto it = m_softBrightness.find(connector);
++  return it == m_softBrightness.end() ? 1.0F : it->second;
++}
++
++bool GammaService::anySoftDim() const {
++  for (const auto& [connector, factor] : m_softBrightness) {
++    if (factor < 0.999F) {
++      for (const auto& wo : m_wayland.outputs()) {
++        if (wo.output != nullptr && wo.connectorName == connector) {
++          return true;
++        }
++      }
++    }
++  }
++  return false;
++}
++
++void GammaService::setSoftwareBrightness(const std::string& connector, float factor) {
++  factor = std::clamp(factor, 0.05F, 1.0F);
++  const auto it = m_softBrightness.find(connector);
++  if (it != m_softBrightness.end() && std::abs(it->second - factor) < 0.0005F) {
++    return;
++  }
++  m_softBrightness[connector] = factor;
++  refreshSoft();
++}
++
++// Night light on (m_currentKelvin >= 0): upload the tables again with the new factor. Off: keep
++// gamma control only on dimmed monitors (the others, the laptop panel included, are left alone).
++void GammaService::refreshSoft() {
++  if (m_shellGlobals.gammaControlManager() == nullptr) {
++    return;
++  }
++  if (m_currentKelvin >= 0) {
++    syncOutputs();
++    applyGammaToAll(m_currentKelvin);
++    return;
++  }
++  syncOutputs();
++  std::erase_if(m_outputs, [this](OutputGamma& og) {
++    if (softFactor(og.connector) < 0.999F) {
++      return false;
++    }
++    destroyOutputGamma(og);
++    return true;
++  });
++  for (auto& og : m_outputs) {
++    applyGammaToOutput(og, -1);
++  }
++}
++
+ void GammaService::reevaluateSchedule() { apply(); }
+ 
+ bool GammaService::effectiveConfiguredEnabled() const {
+@@ -283,6 +338,8 @@ void GammaService::onGammaSize(void* data, zwlr_gamma_control_v1* /*ctrl*/, std:
+   og->ready = true;
+   if (og->owner != nullptr && og->owner->m_currentKelvin >= 0) {
+     og->owner->applyGammaToOutput(*og, og->owner->m_currentKelvin);
++  } else if (og->owner != nullptr && og->owner->softFactor(og->connector) < 0.999F) {
++    og->owner->applyGammaToOutput(*og, -1); // galaxybook6: software brightness only
+   }
+ }
+ 
+@@ -334,6 +391,7 @@ void GammaService::syncOutputs() {
+         OutputGamma{
+             .wlOutput = wo.output,
+             .control = ctrl,
++            .connector = wo.connectorName,
+             .gammaSize = 0,
+             .ready = false,
+             .owner = this,
+@@ -377,7 +435,11 @@ void GammaService::applyGammaToOutput(OutputGamma& og, int kelvin) {
+     return;
+   }
+ 
+-  const auto mul = kelvinToRgb(kelvin);
++  auto mul = kelvin >= 0 ? kelvinToRgb(kelvin) : RgbMultipliers{}; // galaxybook6: -1 means no night light
++  const double soft = softFactor(og.connector);                       // galaxybook6: software brightness
++  mul.r *= soft;
++  mul.g *= soft;
++  mul.b *= soft;
+   fillGammaRamp(data, og.gammaSize, mul);
+   munmap(data, tableBytes);
+ 
+@@ -473,6 +535,7 @@ void GammaService::tickGamma() {
+   const GammaTarget t = computeTarget();
+   if (t.kelvin < 0) {
+     restoreAll();
++    refreshSoft(); // galaxybook6
+     notifyStateSnapshot();
+     return;
+   }
+@@ -594,6 +657,7 @@ void GammaService::apply() {
+   if (!effectiveEnabled()) {
+     m_scheduleTimer.stop();
+     restoreAll(); // instant: releasing gamma control restores the compositor's native gamma
++    refreshSoft(); // galaxybook6
+     notifyStateSnapshot();
+     if (m_changeCallback) {
+       m_changeCallback();
+@@ -606,6 +670,7 @@ void GammaService::apply() {
+   const GammaTarget t = computeTarget();
+   if (t.kelvin < 0) {
+     restoreAll();
++    refreshSoft(); // galaxybook6
+     notifyStateSnapshot();
+     if (m_changeCallback) {
+       m_changeCallback();
+diff --git a/src/system/gamma_service.h b/src/system/gamma_service.h
+index c0ac727..fea0dbb 100644
+--- a/src/system/gamma_service.h
++++ b/src/system/gamma_service.h
+@@ -1,5 +1,8 @@
+ #pragma once
+ 
++#include <map>
++#include <string>
++
+ #include "config/config_service.h"
+ #include "core/timer_manager.h"
+ #include "system/night_light_temperature_override.h"
+@@ -48,6 +51,8 @@ public:
+   void setStateFeedbackCallback(StateFeedbackCallback callback);
+   void setStateSnapshotCallback(StateSnapshotCallback callback);
+   void onOutputsChanged();
++  // galaxybook6: software brightness of a monitor (gamma table factor, 1.0 = unchanged), by connector name.
++  void setSoftwareBrightness(const std::string& connector, float factor);
+   void reevaluateSchedule();
+ 
+   bool enabled() const;
+@@ -86,12 +91,16 @@ private:
+   struct OutputGamma {
+     wl_output* wlOutput = nullptr;
+     zwlr_gamma_control_v1* control = nullptr;
++    std::string connector; // galaxybook6
+     std::uint32_t gammaSize = 0;
+     bool ready = false;
+     GammaService* owner = nullptr;
+   };
+ 
+   void syncOutputs();
++  float softFactor(const std::string& connector) const; // galaxybook6
++  bool anySoftDim() const;                              // galaxybook6
++  void refreshSoft();                                   // galaxybook6
+   void destroyOutputGamma(OutputGamma& og);
+   void applyGammaToOutput(OutputGamma& og, int kelvin);
+   void applyGammaToAll(int kelvin);
+@@ -120,6 +129,7 @@ private:
+   std::optional<bool> m_enabledOverride;
+   std::optional<bool> m_forceOverride;
+   NightLightTemperatureOverride m_temperatureOverride;
++  std::map<std::string, float> m_softBrightness; // galaxybook6
+   bool m_locationResolving = false;
+   std::optional<double> m_resolvedLatitude;
+   std::optional<double> m_resolvedLongitude;

@@ -1,0 +1,64 @@
+#!/usr/bin/python3 -I
+"""Frees /dev/video0, held by v4l2loopback since the start (see modprobe.d/galaxybook6-vcam.conf), and gives it to a
+USB camera that is already connected. Runs once at boot, before anybody logs in. Nothing else is touched:
+if anything goes wrong, the slot stays an output-only device that apps do not show, and the cameras work as before."""
+import fcntl
+import glob
+import os
+import sys
+import time
+
+SLOT, CAMERA, REMOVE = 'galaxybook6-slot', 'Galaxy Book Camera', 0x4C81      # V4L2LOOPBACK_CTL_REMOVE
+SYS = '/sys/class/video4linux'
+
+
+def nodes():
+    r = {}
+    for d in glob.glob(f'{SYS}/video*'):
+        try:
+            with open(f'{d}/name') as f:
+                r[int(os.path.basename(d)[5:])] = (f.read().strip(), os.path.realpath(d))
+        except (OSError, ValueError):
+            pass
+    return r
+
+
+def ipu(n):
+    return sum('/0000:00:05.0/' in path or name.startswith('ipu') for name, path in n.values())
+
+
+def main():
+    slot = next((n for n, (name, _) in nodes().items() if name == SLOT), None)
+    if slot is None:
+        print('no slot')
+        return 0
+    # the IPU nodes appear all at once, within a second; without them there is nothing to wait for
+    end, last, same = time.monotonic() + 20, -1, 0
+    while time.monotonic() < end and same < 6:
+        now = ipu(nodes())
+        same = same + 1 if now and now == last else 0
+        last = now
+        time.sleep(0.25)
+    if nodes().get(slot, ('',))[0] != SLOT:
+        return 1
+    fd = os.open('/dev/v4l2loopback', os.O_RDWR)
+    try:
+        fcntl.ioctl(fd, REMOVE, slot)
+    finally:
+        os.close(fd)
+    print(f'/dev/video{slot} is free, IPU nodes: {last}')
+    # a USB camera connected at boot has got another number: let it register again
+    found = []
+    for link in glob.glob('/sys/bus/usb/drivers/uvcvideo/*:*'):
+        mine = [(n, name) for n, (name, path) in nodes().items() if path.startswith(os.path.realpath(link) + '/')]
+        if mine and min(mine)[0] > slot:
+            found.append((min(mine)[0], link))
+    for _, link in sorted(found)[:1]:
+        for what in ('unbind', 'bind'):
+            with open(f'/sys/bus/usb/drivers/uvcvideo/{what}', 'w') as f:
+                f.write(os.path.basename(link))
+        print(f'{os.path.basename(link)}: registered again')
+    return 0
+
+
+sys.exit(main())

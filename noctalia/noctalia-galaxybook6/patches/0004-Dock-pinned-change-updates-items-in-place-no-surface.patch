@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:20:15 +0300
+Subject: [PATCH] Dock pinned change updates items in place (no surface
+ recreation, no flicker)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/shell/dock/dock.cpp | 31 +++++++++++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/src/shell/dock/dock.cpp b/src/shell/dock/dock.cpp
+index 8379e5d..5218693 100644
+--- a/src/shell/dock/dock.cpp
++++ b/src/shell/dock/dock.cpp
+@@ -222,6 +222,14 @@ namespace {
+            });
+   }
+ 
++  DockConfig dockConfigWithoutPinned(DockConfig cfg) { // galaxybook6
++    cfg.pinned.clear();
++    for (auto& override : cfg.monitorOverrides) {
++      override.pinned.reset();
++    }
++    return cfg;
++  }
++
+   std::vector<std::string> dockPinnedOverridePath(const shell::dock::DockInstance& instance) {
+     if (instance.pinnedOverridden && !instance.monitorOverrideTable.empty()) {
+       return {"dock", "monitor", instance.monitorOverrideTable, "pinned"};
+@@ -255,6 +263,29 @@ bool Dock::initialize(CompositorPlatform& platform, ConfigService* config, Rende
+         if (newCfg == m_lastDockConfig && newShadow == m_lastShadow && newBarLayerStack == m_lastBarLayerStack) {
+           return;
+         }
++        // galaxybook6: only the order or list of pinned apps changed: update the icons in place without recreating
++        // the dock surfaces (else the reserved strip vanishes for a moment and Hyprland lays out all windows again).
++        if (newShadow == m_lastShadow && newBarLayerStack == m_lastBarLayerStack
++            && dockConfigWithoutPinned(newCfg) == dockConfigWithoutPinned(m_lastDockConfig) && !m_instances.empty()) {
++          kLog.info("pinned apps changed; updating dock items in place");
++          m_lastDockConfig = newCfg;
++          for (auto& inst : m_instances) {
++            if (inst == nullptr) {
++              continue;
++            }
++            for (const auto& output : m_platform->outputs()) {
++              if (output.output == inst->output) {
++                inst->config = ConfigService::resolveForOutput(newCfg, output);
++                break;
++              }
++            }
++            if (inst->surface != nullptr) {
++              inst->surface->requestUpdateOnly();
++              inst->surface->requestRedraw();
++            }
++          }
++          return;
++        }
+         if (newBarLayerStack != m_lastBarLayerStack && newCfg == m_lastDockConfig && newShadow == m_lastShadow) {
+           kLog.info("bar layer stack changed; recreating dock surfaces");
+         }

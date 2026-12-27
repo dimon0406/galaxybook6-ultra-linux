@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:40:47 +0300
+Subject: [PATCH] Overlays: a command that closes them all, and no overview
+ left hanging
+
+overlays-close drops panels, overview, switcher and screen selection at once.
+The overview ends a gesture, opening or closing that gets no end for 4 s: until
+then it may be invisible and take every click.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/app/application_ipc.cpp               |  7 +++++
+ src/capture/screenshot_service.cpp        | 10 +++++++
+ src/capture/screenshot_service.h          |  2 ++
+ src/cli/schema_msg.h                      | 10 +++++++
+ src/shell/overview/workspace_overview.cpp | 34 +++++++++++++++++++++++
+ src/shell/overview/workspace_overview.h   |  4 +++
+ src/shell/switcher/window_switcher.h      |  2 +-
+ 7 files changed, 68 insertions(+), 1 deletion(-)
+
+diff --git a/src/app/application_ipc.cpp b/src/app/application_ipc.cpp
+index 8afa871..3ac7492 100644
+--- a/src/app/application_ipc.cpp
++++ b/src/app/application_ipc.cpp
+@@ -729,6 +729,13 @@ void Application::initIpc() {
+   m_screenshotService.registerIpc(m_ipcService, m_configService);
+   m_windowSwitcher.registerIpc(m_ipcService);
+   m_workspaceOverview.registerIpc(m_ipcService);
++  m_ipcService.bind(noctalia::cli::msg::overlaysClose, [this](const std::string& /*args*/) -> std::string {
++    m_workspaceOverview.abort();
++    m_screenshotService.closeOverlays();
++    m_windowSwitcher.hide();
++    m_panelManager.closePanel(false);
++    return "ok\n";
++  });
+   for (const noctalia::cli::Command& command : noctalia::cli::kMsgCmd.subcommands) {
+     if (!m_ipcService.hasHandler(command.name)) {
+       kLog.debug("IPC schema command '{}' has no registered handler", command.name);
+diff --git a/src/capture/screenshot_service.cpp b/src/capture/screenshot_service.cpp
+index 15a3f80..df01b6e 100644
+--- a/src/capture/screenshot_service.cpp
++++ b/src/capture/screenshot_service.cpp
+@@ -1565,6 +1565,16 @@ void ScreenshotService::abortFreezeCapture(const std::string& message) {
+   }
+ }
+ 
++void ScreenshotService::closeOverlays() {
++  cancelRegionCapture();
++  if (m_annotationOverlay != nullptr && m_annotationOverlay->isActive()) {
++    m_annotationOverlay->cancel();
++  }
++  if (m_colorPickerOverlay != nullptr && m_colorPickerOverlay->isActive()) {
++    m_colorPickerOverlay->cancel();
++  }
++}
++
+ void ScreenshotService::cancelRegionCapture() {
+   cancelAllOutputsBatch();
+   if (m_freezeCaptureActive) {
+diff --git a/src/capture/screenshot_service.h b/src/capture/screenshot_service.h
+index b75001f..0aa979c 100644
+--- a/src/capture/screenshot_service.h
++++ b/src/capture/screenshot_service.h
+@@ -91,6 +91,8 @@ public:
+   static OutputOptions outputOptionsFromConfig(const Config& config);
+ 
+   void registerIpc(IpcService& ipc, const ConfigService& configService);
++  // Region selection, annotation and colour picker, without a result.
++  void closeOverlays();
+ 
+   void setSoundPlayer(SoundPlayer* soundPlayer);
+ 
+diff --git a/src/cli/schema_msg.h b/src/cli/schema_msg.h
+index 0b4d914..88dc700 100644
+--- a/src/cli/schema_msg.h
++++ b/src/cli/schema_msg.h
+@@ -701,6 +701,15 @@ namespace noctalia::cli {
+                                       kMsgOverviewPositionals,
+                                       {},
+                                       false};
++    inline constexpr Command overlaysClose{"overlays-close",
++                                           "Close everything that can lie over the windows: panels, overview, switcher, "
++                                           "screen selection (not the lock screen)",
++                                           {},
++                                           {},
++                                           {},
++                                           {},
++                                           {},
++                                           false};
+     inline constexpr Command panelClose{
+         "panel-close",
+         "Close the active panel, or close the named panel if it is active",
+@@ -1045,6 +1054,7 @@ namespace noctalia::cli {
+       msg::osdShow,
+       msg::osdToggle,
+       msg::overview,
++      msg::overlaysClose,
+       msg::panelClose,
+       msg::panelOpen,
+       msg::panelToggle,
+diff --git a/src/shell/overview/workspace_overview.cpp b/src/shell/overview/workspace_overview.cpp
+index 2c9016c..467dabe 100644
+--- a/src/shell/overview/workspace_overview.cpp
++++ b/src/shell/overview/workspace_overview.cpp
+@@ -57,6 +57,7 @@ namespace {
+   constexpr double kCaptureIntervalMs = 33.0;
+   // The first frame waits for its previews this long at most.
+   constexpr int kShowDeadlineMs = 120;
++  constexpr int kWatchMs = 4000;
+   // The real desktop fades into the overview over the first part of the way: windows start exactly where they are,
+   // only their borders and shadows differ.
+   constexpr float kFadePart = 0.12F;
+@@ -264,6 +265,7 @@ void WorkspaceOverview::onGesture(std::string_view data) {
+     m_animations.cancel(m_progressAnim);
+     m_progressAnim = 0;
+     m_phase = Phase::Tracking;
++    watch();
+     m_trackBase = m_progress;
+     m_trackUp = up;
+     m_trackNow = m_trackPeak = 0.0F;
+@@ -283,6 +285,7 @@ void WorkspaceOverview::onGesture(std::string_view data) {
+     return;
+   }
+   if (verb == "move" && m_phase == Phase::Tracking) {
++    m_lastStep = std::chrono::steady_clock::now();
+     m_trackNow = parseFloat(arg);
+     m_trackPeak = std::min(m_trackPeak, m_trackNow);
+     // The desktop below shows through at the very end; it must have the new window or workspace by then.
+@@ -389,6 +392,7 @@ void WorkspaceOverview::open() {
+     m_surface->setKeyboardInteractivity(LayerShellKeyboard::Exclusive);
+   }
+   m_phase = Phase::Opening;
++  watch();
+   if (m_shown) {
+     settle(1.0F);
+   }
+@@ -404,6 +408,7 @@ void WorkspaceOverview::close() {
+ void WorkspaceOverview::beginClosing() {
+   endDrag(false);
+   m_phase = Phase::Closing;
++  watch();
+   if (!m_shown) {
+     const auto session = m_session;
+     DeferredCall::callLater([this, session] {
+@@ -436,6 +441,34 @@ void WorkspaceOverview::beginClosing() {
+   settle(0.0F);
+ }
+ 
++// While it follows the fingers, opens or closes, the overview can be invisible and still take every click. These phases
++// end by a gesture event or a frame of the output; if that never comes (fingers lost, output asleep), end them here.
++void WorkspaceOverview::watch() {
++  m_lastStep = std::chrono::steady_clock::now();
++  m_watchTimer.start(std::chrono::milliseconds(kWatchMs), [this] {
++    if (m_phase == Phase::Closed || m_phase == Phase::Open) {
++      return;
++    }
++    const auto quiet = std::chrono::steady_clock::now() - m_lastStep;
++    if (quiet < std::chrono::milliseconds(kWatchMs - 50)) {
++      const auto step = m_lastStep;
++      watch();
++      m_lastStep = step;
++      return;
++    }
++    if (m_phase == Phase::Tracking) {
++      kLog.warn("the gesture has no end, going back");
++      onGesture("end 0");
++    } else if (m_phase == Phase::Closing) {
++      kLog.warn("closing got stuck");
++      finishClose();
++    } else {
++      kLog.warn("opening got stuck");
++      abort();
++    }
++  });
++}
++
+ void WorkspaceOverview::settle(float target) {
+   m_animations.cancel(m_progressAnim);
+   m_progressAnim = 0;
+@@ -515,6 +548,7 @@ void WorkspaceOverview::abort() {
+   m_showTimer.stop();
+   m_refreshTimer.stop();
+   m_focusTimer.stop();
++  m_watchTimer.stop();
+   m_animations.cancelAll();
+   m_progressAnim = m_scrollAnim = m_layoutAnim = 0;
+   if (m_surface != nullptr) {
+diff --git a/src/shell/overview/workspace_overview.h b/src/shell/overview/workspace_overview.h
+index 17266da..19b504a 100644
+--- a/src/shell/overview/workspace_overview.h
++++ b/src/shell/overview/workspace_overview.h
+@@ -6,6 +6,7 @@
+ #include "system/icon_resolver.h"
+ #include "wayland/wayland_seat.h"
+ 
++#include <chrono>
+ #include <cstdint>
+ #include <map>
+ #include <memory>
+@@ -82,6 +83,7 @@ private:
+   struct Thumb;
+ 
+   void onGesture(std::string_view data);
++  void watch();
+   bool start(bool tracking);
+   bool readCompositor();
+   void refresh();
+@@ -203,6 +205,8 @@ private:
+   Timer m_showTimer;
+   Timer m_refreshTimer;
+   Timer m_focusTimer;
++  Timer m_watchTimer;
++  std::chrono::steady_clock::time_point m_lastStep; // last sign of life of a phase that has to end by itself
+ 
+   // Pointer
+   float m_px = 0.0F;
+diff --git a/src/shell/switcher/window_switcher.h b/src/shell/switcher/window_switcher.h
+index 4ff973e..c067e53 100644
+--- a/src/shell/switcher/window_switcher.h
++++ b/src/shell/switcher/window_switcher.h
+@@ -44,6 +44,7 @@ public:
+   void onOutputChange();
+   void onToplevelChange();
+   void show(wl_output* output);
++  void hide();
+ 
+   bool isActive() const noexcept { return m_active; }
+   bool onPointerEvent(const PointerEvent& event);
+@@ -53,7 +54,6 @@ public:
+ private:
+   struct Instance;
+ 
+-  void hide();
+   void refreshWindows();
+   void setSelectedIndex(std::size_t index);
+   void cycleSelection(int delta);

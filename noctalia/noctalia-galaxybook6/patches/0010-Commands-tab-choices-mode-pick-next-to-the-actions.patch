@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:11:54 +0300
+Subject: [PATCH] Commands tab: choices (mode pick) next to the actions
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../control_center/tabs/commands_tab.cpp      | 91 ++++++++++++++++++-
+ src/shell/control_center/tabs/commands_tab.h  | 12 ++-
+ 2 files changed, 100 insertions(+), 3 deletions(-)
+
+diff --git a/src/shell/control_center/tabs/commands_tab.cpp b/src/shell/control_center/tabs/commands_tab.cpp
+index cb2bebf..ad79245 100644
+--- a/src/shell/control_center/tabs/commands_tab.cpp
++++ b/src/shell/control_center/tabs/commands_tab.cpp
+@@ -243,7 +243,8 @@ namespace {
+       "# Mode:\n"
+       "#   run  - run in the background;\n"
+       "#   term - run in a terminal, the window waits for Enter at the end;\n"
+-      "#   ask  - open a terminal, show the command and run it only after Enter.\n"
++      "#   ask  - open a terminal, show the command and run it only after Enter;\n"
++      "#   pick - a choice: the command alone prints value|name|description|* (* if chosen), with a value it sets it.\n"
+       "# State check: a command, exit code 0 means on, anything else means off.\n"
+       "# Run root commands in term or ask mode with sudo: the terminal asks for the password.\n"
+       "# Example of your own line:\n"
+@@ -257,7 +258,8 @@ namespace {
+       "# Режим:\n"
+       "#   run  — выполнить в фоне;\n"
+       "#   term — выполнить в терминале, окно ждёт Enter в конце;\n"
+-      "#   ask  — открыть терминал, показать команду и выполнить только после Enter.\n"
++      "#   ask  — открыть терминал, показать команду и выполнить только после Enter;\n"
++      "#   pick — выбор: сама команда печатает значение|название|описание|* (* у выбранного), со значением — ставит его.\n"
+       "# Проверка состояния: команда, код 0 — «вкл», иначе «выкл».\n"
+       "# Команды с root запускайте в режиме term или ask через sudo — пароль спросит терминал.\n"
+       "# Пример своей строки:\n"
+@@ -473,6 +475,9 @@ void CommandsTab::reloadData() {
+       a.glyph = f[1].empty() ? "terminal-2" : f[1];
+       a.mode = f[2];
+       a.command = f[3];
++      if (a.mode == "pick") {
++        loadOptions(a);
++      }
+       m_actions.push_back(std::move(a));
+     }
+   }
+@@ -491,6 +496,51 @@ std::string CommandsTab::actionState(const Action& action) const {
+   return (r.exitCode == 0 && !r.timedOut) ? "on" : "off";
+ }
+ 
++void CommandsTab::loadOptions(Action& action) {
++  action.options.clear();
++  action.selected = 0;
++  const auto r = process::runSyncWithTimeout({"sh", "-c", action.command}, std::chrono::milliseconds(1500));
++  if (r.exitCode != 0 || r.timedOut) {
++    return;
++  }
++  std::size_t pos = 0;
++  while (pos < r.out.size()) {
++    const auto end = std::min(r.out.find('\n', pos), r.out.size());
++    const std::string line = r.out.substr(pos, end - pos);
++    pos = end + 1;
++    std::vector<std::string> f;
++    std::size_t at = 0;
++    while (true) {
++      const auto bar = line.find('|', at);
++      f.push_back(trim(line.substr(at, bar == std::string::npos ? std::string::npos : bar - at)));
++      if (bar == std::string::npos) {
++        break;
++      }
++      at = bar + 1;
++    }
++    if (f.size() < 3 || f[0].empty()) {
++      continue;
++    }
++    if (f.size() > 3 && f[3] == "*") {
++      action.selected = action.options.size();
++    }
++    action.options.push_back({.value = f[0], .label = f[1], .about = f[2]});
++  }
++}
++
++void CommandsTab::choose(std::size_t action, std::size_t option) {
++  if (action >= m_actions.size() || option >= m_actions[action].options.size()) {
++    return;
++  }
++  auto& a = m_actions[action];
++  a.selected = option;
++  // the value is a parameter of its own, not part of the command
++  const bool ok = process::runAsync({"sh", "-c", a.command + " \"$1\"", "sh", a.options[option].value});
++  kLog.info("choice «{}» = {} {}", a.title, a.options[option].value, ok ? "started" : "failed to start");
++  m_dirty = true;
++  PanelManager::instance().requestLayout();
++}
++
+ void CommandsTab::runAction(const Action& action) {
+   bool ok = false;
+   if (action.mode == "term" || action.mode == "ask") {
+@@ -632,6 +682,43 @@ void CommandsTab::rebuildActions(float scale) {
+   }});
+   for (std::size_t i = 0; i < m_actions.size(); ++i) {
+     const auto& a = m_actions[i];
++    if (a.mode == "pick") {
++      if (a.options.empty()) {
++        continue;
++      }
++      std::vector<ui::SegmentedOption> segments;
++      for (const auto& o : a.options) {
++        segments.push_back({.label = o.label});
++      }
++      auto block = ui::column({.align = FlexAlign::Stretch, .gap = Style::spaceXs * scale});
++      block->addChild(ui::row(
++          {.align = FlexAlign::Center, .gap = Style::spaceMd * scale},
++          ui::label({
++              .text = a.title,
++              .fontSize = Style::fontSizeBody * scale,
++              .color = colorSpecFromRole(ColorRole::OnSurface),
++              .width = 110.0F * scale,
++              .minWidth = 110.0F * scale,
++              .maxLines = 1,
++          }),
++          ui::segmented({
++              .options = std::move(segments),
++              .selectedIndex = a.selected,
++              .fontSize = Style::fontSizeCaption * scale,
++              .scale = scale,
++              .equalSegmentWidths = false,
++              .onChange = [this, i](std::size_t option) { choose(i, option); },
++          })
++      ));
++      block->addChild(ui::label({
++          .text = a.options[a.selected].about,
++          .fontSize = Style::fontSizeCaption * scale,
++          .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
++          .maxLines = 4,
++      }));
++      card->addChild(std::move(block));
++      continue;
++    }
+     const std::string state = i < m_actionStates.size() ? m_actionStates[i] : std::string{};
+     std::string hint = a.mode == "ask" ? trc("after-enter") : a.mode == "term" ? trc("in-terminal") : std::string{};
+     card->addChild(ui::row(
+diff --git a/src/shell/control_center/tabs/commands_tab.h b/src/shell/control_center/tabs/commands_tab.h
+index 7eaf3cb..ad3c3d4 100644
+--- a/src/shell/control_center/tabs/commands_tab.h
++++ b/src/shell/control_center/tabs/commands_tab.h
+@@ -34,9 +34,17 @@ public:
+   struct Action {
+     std::string title;
+     std::string glyph;
+-    std::string mode; // run | term | ask
++    std::string mode; // run | term | ask | pick
+     std::string command;
+     std::string stateCommand;
++    // pick: the choices the command prints, "value|name|description|*", with an asterisk on the chosen one
++    struct Option {
++      std::string value;
++      std::string label;
++      std::string about;
++    };
++    std::vector<Option> options;
++    std::size_t selected = 0;
+   };
+ 
+ private:
+@@ -48,6 +56,8 @@ private:
+   void rebuildShortcuts(float scale);
+   void rebuildActions(float scale);
+   void runAction(const Action& action);
++  static void loadOptions(Action& action);
++  void choose(std::size_t action, std::size_t option);
+   std::string actionState(const Action& action) const;
+ 
+   Flex* m_root = nullptr;

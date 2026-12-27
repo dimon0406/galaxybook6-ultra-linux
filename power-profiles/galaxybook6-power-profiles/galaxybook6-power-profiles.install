@@ -1,0 +1,9 @@
+# The daemon starts again with the profile that was chosen before (it is stored in /var/lib/power-profiles-daemon).
+_restart() {
+	[ -d /run/systemd/system ] || return 0
+	systemctl daemon-reload || :
+	systemctl try-restart power-profiles-daemon.service || :
+}
+post_install() { _restart; }
+post_upgrade() { _restart; }
+post_remove() { _restart; }

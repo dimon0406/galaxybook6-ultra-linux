@@ -1,0 +1,34 @@
+#!/bin/bash
+# Switches the Galaxy Book white balance module on only if the installed libcamera has the version it was built for
+# and all symbols it needs. Otherwise the stock module is used.
+D=/usr/lib/galaxybook6-libcamera-awb; V=/var/lib/galaxybook6-libcamera-awb; L=$V/ipa
+# Text in the system language (LANG): English, or Russian for ru
+case ${LANG:-} in ru*) say() { printf '%s' "$2"; } ;; *) say() { printf '%s' "$1"; } ;; esac
+built=$(cat $D/built-for 2>/dev/null)
+have=$(pacman -Q libcamera 2>/dev/null | awk '{print $2}'); have=${have%-*}; have=${have#*:}
+ipa=$(pacman -Q libcamera-ipa 2>/dev/null | awk '{print $2}'); ipa=${ipa%-*}; ipa=${ipa#*:}
+why=""
+[ -n "$built" ] && [ "$have" = "$built" ] || why="$(say "libcamera $have, module built for $built" "libcamera $have, модуль собран под $built")"
+[ -z "$why" ] && [ "$ipa" = "$built" ] || why=${why:-"$(say "libcamera-ipa $ipa, module built for $built" "libcamera-ipa $ipa, модуль собран под $built")"}
+if [ -z "$why" ]; then
+  miss=$(comm -23 <(nm -D --undefined-only $D/ipa/ipa_soft_simple.so | awk '{print $2}' | grep -vE '^(__gmon_start__|_ITM_.*|.*@.*)$' | sort -u) \
+                  <(nm -D --defined-only /usr/lib/libcamera.so.0.7 /usr/lib/libcamera-base.so.0.7 2>/dev/null | awk '{print $3}' | sort -u) | wc -l)
+  [ "$miss" = 0 ] || why="$(say "libcamera lacks $miss symbols the module needs" "в libcamera нет $miss символов, нужных модулю")"
+fi
+mkdir -p $V
+if [ -z "$why" ]; then
+  [ "$(readlink $L)" = "$D/ipa" ] || { rm -rf $L; ln -s $D/ipa $L; }
+  rm -f $V/disabled
+  echo "$(say "  Galaxy Book white balance module is on (libcamera $have)." "  Модуль баланса белого Galaxy Book включён (libcamera $have).")"
+else
+  rm -rf $L; mkdir -p $L; printf '%s\n' "$why" > $V/disabled
+  msg="$(say "Camera: the Galaxy Book white balance module is off ($why), the stock libcamera module is used. Rebuild galaxybook6-libcamera-awb for the new libcamera." "Камера: модуль баланса белого Galaxy Book отключён ($why), работает штатный модуль libcamera. Пересоберите galaxybook6-libcamera-awb под новую libcamera.")"
+  echo "  $(say "WARNING" "ВНИМАНИЕ"): $msg"
+  for u in $(loginctl list-users --no-legend 2>/dev/null | awk '{print $2}'); do
+    uid=$(id -u $u 2>/dev/null) || continue
+    [ -S /run/user/$uid/bus ] && runuser -u $u -- env DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus \
+      notify-send -a "Galaxy Book" -u critical "$(say Camera Камера)" "$msg" 2>/dev/null || :
+  done
+fi
+echo "$(say "  To apply the change now: systemctl --user restart wireplumber (or log in again)." "  Чтобы изменение подействовало сейчас: systemctl --user restart wireplumber (или перелогиньтесь).")"
+exit 0

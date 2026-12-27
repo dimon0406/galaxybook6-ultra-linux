@@ -1,0 +1,67 @@
+#!/bin/sh
+# Relay the built-in SC200PC camera into the "Galaxy Book Camera" v4l2loopback device, on demand (v4l2-relayd).
+# Source: the libcamera software ISP (PipeWire node), 1280x720.
+#
+# The source is pinned to the built-in camera. With node.dont-fallback /
+# dont-move / dont-reconnect WirePlumber never substitutes another camera
+# (e.g. a USB camera that became the default source): if the built-in
+# node is missing, the stream fails instead and v4l2-relayd retries on the
+# next open.
+set -eu
+
+CAMERA_NODE=${GB6_VCAM_NODE:-libcamera_input.__SB_.LNK0}
+LABEL="Galaxy Book Camera"
+
+dev=
+for f in /sys/devices/virtual/video4linux/*/name; do
+    [ -r "$f" ] || continue
+    if [ "$(cat "$f")" = "$LABEL" ]; then
+        dev=${f%/name}; dev=/dev/${dev##*/}; break
+    fi
+done
+[ -n "$dev" ] || { echo "no \"$LABEL\" v4l2loopback device (is v4l2loopback loaded?)" >&2; exit 1; }
+
+CAPS="video/x-raw,format=YUY2,width=1280,height=720,framerate=30/1"
+PROPS="props,node.dont-fallback=true,node.dont-move=true,node.dont-reconnect=true,node.description=Galaxy-Book-Camera-relay"
+
+# Camera turned off with Fn+F11 (galaxybook6-fnkeys). galaxybook6-fnkey creates the user flag and
+# restarts this service BEFORE access to the device is closed, so the relay keeps its open
+# loopback and programs that already use the camera get black frames instead of a frozen one.
+# Without access to the loopback (e.g. started after the camera was closed) just exit cleanly.
+OFF=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/galaxybook6-camera-off
+if [ -e "$OFF" ] || [ -e /run/galaxybook6-camera-blocked ]; then
+    [ -w "$dev" ] || { echo "built-in camera is turned off (Fn+F11)" >&2; exit 0; }
+    # v4l2-relayd only notices readers that start after it, so write black frames directly
+    # for 20 s: programs that already show the camera get a black picture (it stays black
+    # after the writer exits). Then exit: nothing runs while the camera is off.
+    echo "built-in camera is turned off (Fn+F11): black frames for 20 s" >&2
+    gst-launch-1.0 -q videotestsrc pattern=black is-live=true num-buffers=600 \
+        ! "$CAPS" ! v4l2sink device="$dev" sync=true >/dev/null 2>&1 || :
+    exit 0
+fi
+# At login this service can start before WirePlumber has added the camera. pipewiresrc
+# then never finds its target (dont-reconnect) and the virtual camera only shows the
+# placeholder until the service is restarted. Wait for the camera node (up to 60 s).
+i=0
+until pw-cli ls Node 2>/dev/null | grep -q "node.name = \"$CAMERA_NODE\""; do
+    i=$((i + 1))
+    [ $i -lt 60 ] || { echo "camera node $CAMERA_NODE not found in PipeWire after 60 s" >&2; exit 1; }
+    sleep 1
+done
+
+# The software ISP makes 1280x720 by cropping the centre of the sensor, so ask
+# for the full 1920x1080 frame and scale it down: full field of view, less noise.
+# hqdn3d is a mostly temporal denoiser; the light sharpening restores edges.
+# GB6_VCAM_DENOISE=0 turns both off (saves about one CPU core while streaming).
+FILTER=
+if [ "${GB6_VCAM_DENOISE:-1}" != 0 ] && gst-inspect-1.0 --exists frei0r-filter-hqdn3d; then
+    FILTER="video/x-raw,format=RGBA,width=1280,height=720 ! frei0r-filter-hqdn3d spatial=0.03 temporal=0.12 ! frei0r-filter-sharpness amount=0.3 size=0 !"
+fi
+
+# videorate skip-to-first: without it the first frame is duplicated for the whole
+#   time since the service started (a CPU core at 100%, frozen picture).
+# appsrc max-buffers/leaky: never build up a backlog.
+# v4l2sink sync=false: frames are live already; syncing drops them as late.
+exec /usr/bin/v4l2-relayd \
+    -i "pipewiresrc target-object=$CAMERA_NODE stream-properties=$PROPS ! video/x-raw,width=1920,height=1080 ! videoconvertscale method=bilinear2 ! $FILTER videoconvert ! videorate skip-to-first=true" \
+    -o "appsrc name=appsrc caps=$CAPS max-buffers=4 leaky-type=downstream ! videoconvert ! v4l2sink name=v4l2sink sync=false device=$dev"

@@ -1,0 +1,18 @@
+galaxybook6-vcam: the virtual V4L2 camera "Galaxy Book Camera" (/dev/video1) for programs that do not speak
+PipeWire (Telegram, Discord, Zoom).
+
+How it works: the v4l2loopback module of the kernel (exclusive_caps=1) and the user service galaxybook6-vcam
+(v4l2-relayd). The real camera is on only while a program takes video from the virtual one.
+
+  systemctl --user status galaxybook6-vcam
+  journalctl --user -u galaxybook6-vcam
+  Switch off:  systemctl --user disable --now galaxybook6-vcam
+
+Picture: the full 1920x1080 frame of the sensor is scaled down to 1280x720, then denoised (hqdn3d) and slightly
+sharpened. To switch the filters off:
+  systemctl --user edit galaxybook6-vcam  ->  [Service] Environment=GB6_VCAM_DENOISE=0
+
+Default camera: a USB camera while it is connected, otherwise the built-in one.
+  PipeWire and portals: priority in 52-galaxybook6-usb-camera-first.conf.
+  Programs that take the first /dev/video*: number 0 is held by a v4l2loopback stub while booting, then
+  galaxybook6-camera-slot removes it and a USB camera gets the number; "Galaxy Book Camera" is always 1.

@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:30:02 +0300
+Subject: [PATCH] Notifications.Inhibited (Do Not Disturb), dock drag starts at
+ 5 px
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/dbus/notification/notification_service.cpp | 12 ++++++++++++
+ src/notification/notification_manager.cpp      |  5 +++++
+ src/notification/notification_manager.h        |  3 +++
+ src/shell/dock/dock_items.cpp                  | 13 +++++++++++--
+ 4 files changed, 31 insertions(+), 2 deletions(-)
+
+diff --git a/src/dbus/notification/notification_service.cpp b/src/dbus/notification/notification_service.cpp
+index f3af57f..c26f93a 100644
+--- a/src/dbus/notification/notification_service.cpp
++++ b/src/dbus/notification/notification_service.cpp
+@@ -136,6 +136,9 @@ NotificationService::NotificationService(SessionBus& bus, NotificationManager& m
+                 .withInputParamNames("id", "action_key")
+                 .implementedAs([this](uint32_t id, const std::string& actionKey) { onInvokeAction(id, actionKey); }),
+ 
++            // galaxybook6: org.freedesktop.Notifications.Inhibited: apps (Telegram and others) see Do Not Disturb
++            sdbus::registerProperty("Inhibited").withGetter([this] { return m_manager.doNotDisturb(); }),
++
+             sdbus::registerSignal("NotificationClosed").withParameters<uint32_t, uint32_t>("id", "reason"),
+ 
+             sdbus::registerSignal(kSignalActivationToken)
+@@ -156,12 +159,20 @@ NotificationService::NotificationService(SessionBus& bus, NotificationManager& m
+     m_manager.setCloseCallback([this](uint32_t id, CloseReason reason, const std::string& sender) {
+       emitClose(id, reason, sender);
+     });
++    m_manager.setDndCallback([this](bool) {
++      try {
++        m_object->emitPropertiesChangedSignal(kInterface, std::vector<sdbus::PropertyName>{sdbus::PropertyName{"Inhibited"}});
++      } catch (const sdbus::Error& e) {
++        kLog.debug("notification Inhibited change signal failed: {}", e.what());
++      }
++    });
+     m_manager.setReplyCallback(
+         [this](uint32_t id, const std::string& text, const std::string& activationToken, const std::string& sender) {
+           emitNotificationReplied(id, text, activationToken, sender);
+         }
+     );
+   } catch (...) {
++    m_manager.setDndCallback(nullptr);
+     m_manager.setCloseCallback(nullptr);
+     m_manager.setActionInvokeCallback(nullptr);
+     m_manager.setReplyCallback(nullptr);
+@@ -178,6 +189,7 @@ NotificationService::NotificationService(SessionBus& bus, NotificationManager& m
+ }
+ 
+ NotificationService::~NotificationService() {
++  m_manager.setDndCallback(nullptr);
+   m_manager.setCloseCallback(nullptr);
+   m_manager.setActionInvokeCallback(nullptr);
+   m_manager.setReplyCallback(nullptr);
+diff --git a/src/notification/notification_manager.cpp b/src/notification/notification_manager.cpp
+index c249a8f..71bccfc 100644
+--- a/src/notification/notification_manager.cpp
++++ b/src/notification/notification_manager.cpp
+@@ -913,8 +913,13 @@ void NotificationManager::setDoNotDisturb(bool enabled) {
+   if (m_stateCallback) {
+     m_stateCallback();
+   }
++  if (m_dndCallback) {
++    m_dndCallback(enabled);
++  }
+ }
+ 
++void NotificationManager::setDndCallback(std::function<void(bool)> callback) { m_dndCallback = std::move(callback); }
++
+ bool NotificationManager::doNotDisturb() const noexcept { return m_doNotDisturb; }
+ 
+ bool NotificationManager::toggleDoNotDisturb() {
+diff --git a/src/notification/notification_manager.h b/src/notification/notification_manager.h
+index 171cf87..76cbb95 100644
+--- a/src/notification/notification_manager.h
++++ b/src/notification/notification_manager.h
+@@ -166,6 +166,8 @@ public:
+   bool doNotDisturb() const noexcept;
+   bool toggleDoNotDisturb();
+   void setStateCallback(StateCallback callback);
++  // galaxybook6: tell the D-Bus service that Do Not Disturb changed (the Inhibited property)
++  void setDndCallback(std::function<void(bool)> callback);
+   void setSoundPlayer(class SoundPlayer* soundPlayer);
+ 
+   // Bar indicator: true when at least one notification was added since the user last
+@@ -239,6 +241,7 @@ private:
+   std::unordered_map<uint32_t, InternalNotificationActionHandler> m_internalActionHandlers;
+   CloseCallback m_closeCallback;
+   StateCallback m_stateCallback;
++  std::function<void(bool)> m_dndCallback;
+   ReplyCallback m_replyCallback;
+   int m_nextCallbackToken{0};
+   uint32_t m_nextId{1};
+diff --git a/src/shell/dock/dock_items.cpp b/src/shell/dock/dock_items.cpp
+index 7b6430a..295909f 100644
+--- a/src/shell/dock/dock_items.cpp
++++ b/src/shell/dock/dock_items.cpp
+@@ -57,6 +57,7 @@ namespace {
+   constexpr float kHoverZoomFalloffInfluence = 1.5F;
+   constexpr std::int32_t kHoverZoomZScale = 100;
+   constexpr auto kDragHoldDelay = std::chrono::milliseconds(300);
++  constexpr float kDragStartDistance = 5.0F; // galaxybook6
+ 
+   float pointerMainOnRow(const DockConfig& cfg, const InputArea* area, float localX, float localY) {
+     if (area == nullptr) {
+@@ -819,12 +820,20 @@ namespace shell::dock {
+         if (!itemPinned || instPtr->drag.sourceIndex != itemIndex) {
+           return;
+         }
++        const auto& dockCfg = instPtr->config;
++        const float mainPos = pointerMainOnRow(dockCfg, instPtr->items[itemIndex].area, d.localX, d.localY);
++        // galaxybook6: a drag starts as soon as the button is held and the cursor has moved
++        // kDragStartDistance along the dock (no 300 ms hold needed; a plain click stays a click).
++        if (!instPtr->drag.armed && !instPtr->drag.active && instPtr->drag.pinned &&
++            std::abs(mainPos - instPtr->drag.startMain) >= kDragStartDistance) {
++          instPtr->drag.holdTimer.stop();
++          instPtr->drag.armed = true;
++          dismissDockTooltipImpl();
++        }
+         if (!instPtr->drag.armed && !instPtr->drag.active) {
+           return;
+         }
+ 
+-        const auto& dockCfg = instPtr->config;
+-        const float mainPos = pointerMainOnRow(dockCfg, instPtr->items[itemIndex].area, d.localX, d.localY);
+         instPtr->drag.currentMain = mainPos;
+         if (instPtr->drag.active) {
+           if (clickContext->callbacks.updateDrag) {

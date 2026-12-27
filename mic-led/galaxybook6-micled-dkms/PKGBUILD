@@ -1,0 +1,25 @@
+pkgname=galaxybook6-micled-dkms
+pkgver=1.2
+pkgrel=1
+pkgdesc='Galaxy Book6: samsung-galaxybook with the Fn+F10 mic mute LED (DKMS, kernels 6.18, 7.3 and 7.4; others keep the stock driver)'
+arch=('any')
+license=('GPL-2.0-only')
+depends=('dkms')
+# The driver sources with our change are in drivers/ (not src: makepkg -C and -c wipe that).
+source=(dkms.conf Makefile select-source micled.inc patch.py 90-galaxybook6-micled.rules)
+sha256sums=(SKIP SKIP SKIP SKIP SKIP SKIP)
+
+package() {
+    d="$pkgdir/usr/src/galaxybook6-micled-$pkgver"
+    install -Dm644 dkms.conf "$d/dkms.conf"
+    install -Dm644 Makefile "$d/Makefile"
+    install -Dm755 select-source "$d/select-source"
+    install -Dm644 micled.inc "$d/micled.inc"
+    install -Dm644 patch.py "$d/patch.py"
+    for v in 6.18 7.3 7.4; do
+        for f in samsung-galaxybook.c firmware_attributes_class.h micled.patch; do
+            install -Dm644 "$startdir/drivers/$v/$f" "$d/src/$v/$f"
+        done
+    done
+    install -Dm644 90-galaxybook6-micled.rules "$pkgdir/usr/lib/udev/rules.d/90-galaxybook6-micled.rules"
+}

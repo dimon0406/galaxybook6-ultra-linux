@@ -1,0 +1,11 @@
+# built packages, downloads, and files that must never be published
+*.pkg.tar*
+*.log
+src/
+pkg/
+*.aiqb
+*.ZIP
+*.zip
+sc200pc.yaml
+sc200pc-samsung.yaml
+*.bin

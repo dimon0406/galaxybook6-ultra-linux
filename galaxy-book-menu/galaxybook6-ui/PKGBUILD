@@ -1,0 +1,12 @@
+pkgname=galaxybook6-ui
+pkgver=1.0
+pkgrel=3
+pkgdesc='Galaxy Book6: shared Glass look (Onest, radius 20, translucent, Noctalia/KDE colors) for our windows'
+arch=('any')
+license=('MIT')
+depends=('python' 'python-gobject' 'gtk4' 'gtk4-layer-shell' 'python-cairo')
+source=(gb6style.py)
+sha256sums=(SKIP)
+package() {
+    install -Dm644 gb6style.py "$pkgdir/usr/lib/galaxybook6-ui/gb6style.py"
+}

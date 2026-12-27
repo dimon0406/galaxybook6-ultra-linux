@@ -1,0 +1,12 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = libcamera
+Target = libcamera-ipa
+Target = galaxybook6-libcamera-awb
+
+[Action]
+Description = Galaxy Book: checking the white-balance IPA module against libcamera...
+When = PostTransaction
+Exec = /usr/lib/galaxybook6-libcamera-awb/galaxybook6-libcamera-awb-check

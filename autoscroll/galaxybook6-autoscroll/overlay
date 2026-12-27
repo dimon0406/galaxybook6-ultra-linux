@@ -1,0 +1,377 @@
+#!/usr/bin/python3 -I
+"""galaxybook6-autoscroll-overlay: the autoscroll mark at the point where the wheel was pressed (Plasma and Hyprland).
+
+A transparent wlr-layer-shell layer (overlay, namespace "galaxybook6-autoscroll") without keyboard and with an empty
+input region: clicks and scrolling go through it. Wheeltani (gb6-overlay.patch) sends datagrams to
+$XDG_RUNTIME_DIR/galaxybook6-autoscroll/overlay.sock: "B" start, "M dx dy" distance from the point of the press,
+"E" end. Cursor position on "B": Hyprland j/cursorpos, Plasma a one-time KWin script that sends
+workspace.cursorPos here over D-Bus. Coordinates are logical, so monitors with different scales work.
+When idle the process sleeps (no timers) and the window is hidden.
+
+Hyprland: while scrolling, the cursor becomes a direction arrow (8 directions and a dot in the dead zone). The cursor
+theme is changed to gb6-autoscroll-<direction> (hyprctl setcursor) and your own comes back on release, also if the
+engine is gone, when this program quits, and after a crash (ExecStopPost: overlay --restore-cursor).
+To switch it off: cursor_arrow = false in settings.toml. In Plasma the cursor does not change.
+"""
+import glob, json, math, os, signal, socket, sys, tomllib
+
+# By default GTK4 draws with Vulkan and opens every graphics card with its first window, the NVIDIA one too,
+# which then stops sleeping. The GL renderer takes only the card of the screen (Intel).
+os.environ.setdefault('GSK_RENDERER', 'gl')
+import gi
+gi.require_version('Gtk', '4.0')
+gi.require_version('Gdk', '4.0')
+gi.require_version('Gtk4LayerShell', '1.0')
+from gi.repository import Gdk, Gio, GLib, GLibUnix, Gtk, Gtk4LayerShell as LS  # noqa: E402
+import cairo  # noqa: E402
+
+sys.path.insert(0, '/usr/lib/galaxybook6-ui')
+import gb6style  # noqa: E402
+
+RUN = os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
+SOCK = os.path.join(RUN, 'galaxybook6-autoscroll', 'overlay.sock')
+BUS = 'org.galaxybook6.AutoscrollOverlay'
+XML = f'<node><interface name="{BUS}"><method name="Pos"><arg type="i" direction="in"/><arg type="i" direction="in"/></method></interface></node>'
+SIZE = 56
+DEAD = 12          # mouse units: closer than this no arrow is lit (like the dead zone of Wheeltani)
+KWIN_JS = os.path.join(RUN, 'galaxybook6-autoscroll', 'cursorpos.js')
+CURSOR_STATE = os.path.join(RUN, 'galaxybook6-autoscroll', 'cursor-arrow')   # "theme size" while an arrow is shown
+ASET = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'),
+                    'galaxybook6-autoscroll', 'settings.toml')
+SECTORS = ('e', 'se', 's', 'sw', 'w', 'nw', 'n', 'ne')   # y grows down: +45 degrees is right and down
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def hypr_sock():
+    sig = os.environ.get('HYPRLAND_INSTANCE_SIGNATURE')
+    if sig and os.path.exists(f'{RUN}/hypr/{sig}/.socket.sock'):
+        return f'{RUN}/hypr/{sig}/.socket.sock'
+    socks = sorted(glob.glob(f'{RUN}/hypr/*/.socket.sock'), key=os.path.getmtime)
+    if socks and 'HYPR' in os.environ.get('XDG_CURRENT_DESKTOP', '').upper():
+        return socks[-1]
+    return None
+
+
+def hypr_call(cmd, hs=None):
+    hs = hs or hypr_sock()
+    if not hs:
+        return None
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(1.0)
+    try:
+        s.connect(hs)
+        s.sendall(cmd.encode())
+        out = b''
+        while (c := s.recv(4096)):
+            out += c
+        return out.decode(errors='replace')
+    except OSError as e:
+        log('Hyprland:', cmd, e)
+        return None
+    finally:
+        s.close()
+
+
+def user_cursor():
+    """The cursor theme of the session: set in ~/.config/uwsm/env or hl.env, seen in the environment of Hyprland's children."""
+    me = str(os.getuid())
+    hypr = [p for p in glob.glob('/proc/[0-9]*') if _read(p + '/comm').strip() == 'Hyprland'
+            and _read(p + '/loginuid').strip() in (me, '')]
+    pids = set(os.path.basename(p) for p in hypr)
+    for p in glob.glob('/proc/[0-9]*'):
+        st = _read(p + '/stat')
+        if st and st.rsplit(')', 1)[-1].split()[1] in pids or os.path.basename(p) in pids:
+            env = dict(x.split('=', 1) for x in _read(p + '/environ').split('\0') if '=' in x)
+            if env.get('XCURSOR_THEME'):
+                return env['XCURSOR_THEME'], env.get('XCURSOR_SIZE', '24')
+    return os.environ.get('XCURSOR_THEME', 'default'), os.environ.get('XCURSOR_SIZE', '24')
+
+
+def _read(path):
+    try:
+        with open(path, errors='replace') as f:
+            return f.read()
+    except OSError:
+        return ''
+
+
+def restore_cursor_from_state():
+    """For ExecStopPost: the overlay crashed with an arrow shown, bring the user's theme back."""
+    try:
+        theme, size = open(CURSOR_STATE).read().split()[:2]
+    except (OSError, ValueError):
+        return
+    hypr_call(f'setcursor {theme} {size}')
+    try:
+        os.unlink(CURSOR_STATE)
+    except OSError:
+        pass
+
+
+class Overlay(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id='org.galaxybook6.AutoscrollOverlayApp',
+                         flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.dx = self.dy = 0
+        self.active = False
+        self.win = None
+        self.area = None
+        self.theme = None
+        self.arrow = None          # current direction of the arrow cursor (Hyprland) or None
+        self.mine = None           # the user's cursor theme (theme, size)
+        self.engine = None         # pid of the Wheeltani engine while an arrow is shown
+
+    def do_activate(self):
+        self.hold()
+        self.theme = gb6style.Theme(on_change=lambda c: self.area and self.area.queue_draw())
+        self.area = Gtk.DrawingArea()
+        self.area.set_content_width(SIZE)
+        self.area.set_content_height(SIZE)
+        self.area.set_draw_func(self.draw)
+        w = Gtk.Window(application=self)
+        w.add_css_class('gb6')
+        w.set_decorated(False)
+        w.set_child(self.area)
+        LS.init_for_window(w)
+        LS.set_layer(w, LS.Layer.OVERLAY)
+        LS.set_namespace(w, 'galaxybook6-autoscroll')
+        LS.set_keyboard_mode(w, LS.KeyboardMode.NONE)
+        LS.set_exclusive_zone(w, -1)
+        LS.set_anchor(w, LS.Edge.TOP, True)
+        LS.set_anchor(w, LS.Edge.LEFT, True)
+        w.connect('realize', lambda *_: None)
+        w.connect('map', self.on_map)
+        self.win = w
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+        bus.register_object(f'/{BUS.replace(".", "/")}', Gio.DBusNodeInfo.new_for_xml(XML).interfaces[0],
+                            self.on_call)
+        Gio.bus_own_name_on_connection(bus, BUS, Gio.BusNameOwnerFlags.REPLACE, None, None)
+        os.makedirs(os.path.dirname(SOCK), mode=0o700, exist_ok=True)
+        try:
+            os.unlink(SOCK)
+        except FileNotFoundError:
+            pass
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.sock.bind(SOCK)
+        self.sock.setblocking(False)
+        GLib.io_add_watch(self.sock.fileno(), GLib.IO_IN, self.on_dgram)
+        with open(KWIN_JS, 'w') as f:
+            f.write(f'callDBus("{BUS}", "/{BUS.replace(".", "/")}", "{BUS}", "Pos", '
+                    'Math.round(workspace.cursorPos.x), Math.round(workspace.cursorPos.y));\n')
+        GLibUnix.signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, self.on_term)
+        GLibUnix.signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, self.on_term)
+        restore_cursor_from_state()                # the previous instance crashed with an arrow shown
+        log('ready:', SOCK, '(Hyprland)' if hypr_sock() else '(KWin)')
+
+    def on_term(self):
+        self.cursor_restore()
+        self.quit()
+        return GLib.SOURCE_REMOVE
+
+    # ---------- arrow cursor (Hyprland only) ----------
+    def cursor_enabled(self):
+        try:
+            with open(ASET, 'rb') as f:
+                return bool(tomllib.load(f).get('cursor_arrow', True))
+        except (OSError, tomllib.TOMLDecodeError):
+            return True
+
+    def cursor_update(self):
+        try:
+            if self.arrow is None and not (hypr_sock() and self.cursor_enabled()):
+                return
+            dist = max(abs(self.dx), abs(self.dy))
+            if dist <= DEAD:
+                want = 'c'
+            else:
+                ang = math.degrees(math.atan2(self.dy, self.dx))
+                want = SECTORS[round(ang / 45) % 8]
+                if self.arrow in SECTORS:          # 8 degrees of margin, so that the arrow does not flicker between two sectors
+                    cur = SECTORS.index(self.arrow) * 45
+                    if abs((ang - cur + 180) % 360 - 180) < 22.5 + 8:
+                        want = self.arrow
+            if want == self.arrow:
+                return
+            if self.mine is None:
+                self.mine = user_cursor()
+            if self.arrow is None:
+                with open(CURSOR_STATE, 'w') as f:
+                    f.write(f'{self.mine[0]} {self.mine[1]}\n')
+                self.engine = self.engine_pid()
+                GLib.timeout_add(1000, self.cursor_watch)
+            self.arrow = want
+            hypr_call(f'setcursor gb6-autoscroll-{want} {self.mine[1]}')
+        except Exception as e:                     # the cursor is decoration, scrolling matters more
+            log('cursor:', repr(e))
+
+    def cursor_restore(self):
+        if self.arrow is None:
+            return
+        self.arrow = None
+        try:
+            hypr_call(f'setcursor {self.mine[0]} {self.mine[1]}')
+            os.unlink(CURSOR_STATE)
+        except Exception as e:
+            log('cursor:', repr(e))
+
+    def engine_pid(self):
+        for p in glob.glob('/proc/[0-9]*'):
+            if _read(p + '/comm').strip().startswith('wayland-wheelta'):
+                return os.path.basename(p)
+        return None
+
+    def cursor_watch(self):
+        """While an arrow is shown: if the engine is gone (no end will come), bring the user's theme back."""
+        if self.arrow is None:
+            return GLib.SOURCE_REMOVE
+        if self.engine is None or not os.path.exists(f'/proc/{self.engine}'):
+            self.active = False
+            self.win.set_visible(False)
+            self.cursor_restore()
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
+
+    def on_map(self, w):
+        s = w.get_surface()
+        if s:
+            s.set_input_region(cairo.Region())     # clicks and the wheel go through the mark
+
+    # ---------- Wheeltani events ----------
+    def on_dgram(self, fd, cond):
+        while True:
+            try:
+                msg = self.sock.recv(64).decode(errors='replace').split()
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            if not msg:
+                continue
+            if msg[0] == 'B':
+                self.active, self.dx, self.dy = True, 0, 0
+                self.request_pos()
+                self.cursor_update()
+            elif msg[0] == 'M' and len(msg) == 3 and self.active:
+                try:
+                    self.dx, self.dy = int(msg[1]), int(msg[2])
+                except ValueError:
+                    continue
+                self.area.queue_draw()
+                self.cursor_update()
+            elif msg[0] == 'E':
+                self.active = False
+                self.win.set_visible(False)
+                self.cursor_restore()
+        return True
+
+    def request_pos(self):
+        hs = hypr_sock()
+        if hs:
+            try:
+                s = socket.socket(socket.AF_UNIX)
+                s.settimeout(0.3)
+                s.connect(hs)
+                s.sendall(b'j/cursorpos')
+                out = b''
+                while (c := s.recv(4096)):
+                    out += c
+                s.close()
+                p = json.loads(out)
+                self.show_at(int(p['x']), int(p['y']))
+            except (OSError, ValueError, KeyError) as e:
+                log('Hyprland cursorpos:', e)
+            return
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+        name = 'galaxybook6-autoscroll-pos'
+
+        def call(method, sig, args, cb=None, path='/Scripting', iface='org.kde.kwin.Scripting'):
+            bus.call('org.kde.KWin', path, iface, method, GLib.Variant(sig, args) if sig else None,
+                     None, 0, 1000, None, cb)
+
+        def loaded(src, res):
+            try:
+                sid = src.call_finish(res).unpack()[0]
+            except GLib.Error as e:
+                log('KWin loadScript:', e.message)
+                return
+            call('run', None, None, path=f'/Scripting/Script{sid}', iface='org.kde.kwin.Script',
+                 cb=lambda s, r: call('unloadScript', '(s)', (name,)))
+        call('unloadScript', '(s)', (name,),
+             cb=lambda s, r: call('loadScript', '(ss)', (KWIN_JS, name), cb=loaded))
+
+    def on_call(self, conn, sender, path, iface, method, params, inv):
+        inv.return_value(None)
+        x, y = params.unpack()
+        if self.active:
+            self.show_at(x, y)
+
+    def show_at(self, x, y):
+        if not self.active:
+            return
+        disp = Gdk.Display.get_default()
+        mons = disp.get_monitors()
+        mon = None
+        for i in range(mons.get_n_items()):
+            m = mons.get_item(i)
+            g = m.get_geometry()
+            if g.x <= x < g.x + g.width and g.y <= y < g.y + g.height:
+                mon = m
+                break
+        if mon is None:
+            return
+        g = mon.get_geometry()
+        w = self.win
+        if w.get_visible():
+            w.set_visible(False)
+        LS.set_monitor(w, mon)
+        LS.set_margin(w, LS.Edge.LEFT, max(0, x - g.x - SIZE // 2))
+        LS.set_margin(w, LS.Edge.TOP, max(0, y - g.y - SIZE // 2))
+        self.area.queue_draw()
+        w.present()
+
+    # ---------- drawing ----------
+    def draw(self, area, cr, w, h):
+        c = self.theme.c if self.theme else gb6style.DEFAULT
+
+        def rgb(hx, a=1.0):
+            hx = hx.lstrip('#')
+            cr.set_source_rgba(int(hx[0:2], 16) / 255, int(hx[2:4], 16) / 255, int(hx[4:6], 16) / 255, a)
+        cx, cy, r = w / 2, h / 2, min(w, h) / 2 - 2
+        cr.arc(cx, cy, r, 0, 2 * math.pi)
+        rgb(c['bg'], 0.82)
+        cr.fill_preserve()
+        rgb(c['fg'], 0.22)
+        cr.set_line_width(1.2)
+        cr.stroke()
+        right = self.dx > DEAD
+        left = self.dx < -DEAD
+        down = self.dy > DEAD
+        up = self.dy < -DEAD
+        for ang, on in ((-math.pi / 2, up), (math.pi / 2, down), (math.pi, left), (0, right)):
+            ax, ay = cx + math.cos(ang) * r * 0.62, cy + math.sin(ang) * r * 0.62
+            px, py = -math.sin(ang), math.cos(ang)
+            tip = 7.5 if on else 6
+            cr.move_to(ax + math.cos(ang) * tip, ay + math.sin(ang) * tip)
+            cr.line_to(ax - math.cos(ang) * 3 + px * tip * 0.85, ay - math.sin(ang) * 3 + py * tip * 0.85)
+            cr.line_to(ax - math.cos(ang) * 3 - px * tip * 0.85, ay - math.sin(ang) * 3 - py * tip * 0.85)
+            cr.close_path()
+            rgb(c['accent'] if on else c['fg'], 1.0 if on else 0.55)
+            cr.fill()
+        cr.arc(cx, cy, 3, 0, 2 * math.pi)
+        rgb(c['accent'] if (left or right or up or down) else c['fg'], 0.9)
+        cr.fill()
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--restore-cursor']:
+        restore_cursor_from_state()
+        sys.exit(0)
+    # The service can start before the session tells systemd the display address (Hyprland without UWSM).
+    # Then leave with an error: systemd starts it again in 3 s, with WAYLAND_DISPLAY.
+    if not os.environ.get('WAYLAND_DISPLAY') or Gdk.Display.get_default() is None:
+        log('no Wayland display yet, leaving, systemd will start me again')
+        sys.exit(1)
+    Overlay().run([])

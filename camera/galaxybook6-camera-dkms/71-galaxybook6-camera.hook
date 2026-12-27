@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/lib/modules/*/vmlinuz
+Target = usr/src/galaxybook6-camera-*/dkms.conf
+
+[Action]
+Description = Checking Galaxy Book6 camera modules for installed kernels...
+When = PostTransaction
+Exec = /usr/share/libalpm/scripts/galaxybook6-camera-check

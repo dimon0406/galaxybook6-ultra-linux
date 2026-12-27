@@ -1,0 +1,14 @@
+# galaxybook6-autoscroll (Wayland-Wheeltani): access for the user of the session (uaccess) to /dev/uinput and to the nodes
+# of EXTERNAL MICE (USB, Bluetooth). Not given: keyboards, keyboard+mouse nodes, the touchpad and its i2c "Mouse" node,
+# tablets, joysticks. Number 70: after 60-input-id and 60-persistent-input (ID_INPUT_*, ID_BUS), before 73-seat-late.
+ACTION!="add|change", GOTO="gb6_autoscroll_end"
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
+KERNEL!="event[0-9]*", GOTO="gb6_autoscroll_end"
+SUBSYSTEM!="input", GOTO="gb6_autoscroll_end"
+ENV{ID_INPUT_MOUSE}!="1", GOTO="gb6_autoscroll_end"
+ENV{ID_INPUT_KEYBOARD}=="1", GOTO="gb6_autoscroll_end"
+ENV{ID_INPUT_TOUCHPAD}=="1", GOTO="gb6_autoscroll_end"
+ENV{ID_INPUT_TABLET}=="1", GOTO="gb6_autoscroll_end"
+ENV{ID_INPUT_JOYSTICK}=="1", GOTO="gb6_autoscroll_end"
+ENV{ID_BUS}=="usb|bluetooth", TAG+="uaccess"
+LABEL="gb6_autoscroll_end"

@@ -1,0 +1,7 @@
+[Unit]
+Description=Galaxy Book: release stuck mouse buttons, restart autoscroll, close stuck overlays (%i)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/galaxybook6-autoscroll/input-reset %i
+TimeoutStartSec=40

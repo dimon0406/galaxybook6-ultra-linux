@@ -1,0 +1,121 @@
+#!/bin/sh
+# Galaxy Book touchpad, microphone and camera (Fn+F5, Fn+F10, Fn+F11 and the Galaxy Book menu).
+#   galaxybook6-fnkey mic  toggle|on|off|status   — built-in microphone and the default microphone (PipeWire)
+#   galaxybook6-fnkey cam  toggle|on|off|status   — built-in camera and "Galaxy Book Camera" for all apps (USB cameras are left alone)
+#   galaxybook6-fnkey touchpad toggle|on|off|status — built-in touchpad (always on again after a reboot)
+#   galaxybook6-fnkey restore                     — at login: keep the camera off if it was off
+set -u
+# Text in the system language (LANG): English, or Russian for ru
+case ${LANG:-} in ru*) say() { printf '%s' "$2"; } ;; *) say() { printf '%s' "$1"; } ;; esac
+STATE=${XDG_STATE_HOME:-$HOME/.local/state}/galaxybook6-fnkeys
+FLAG=/run/galaxybook6-camera-blocked
+HELPER=/usr/lib/galaxybook6-fnkeys/camera-block
+VCAM=galaxybook6-vcam.service
+WPV=wireplumber@video-capture.service   # a WirePlumber instance for cameras only
+OFF=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/galaxybook6-camera-off   # for the relay: send black frames
+
+note() {  # $1 kind (a new note of the same kind replaces the old one), $2 icon, $3 text
+    idf=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/galaxybook6-note-$1
+    id=$(cat "$idf" 2>/dev/null); case $id in ''|*[!0-9]*) id=0 ;; esac
+    id=$(notify-send -a "Galaxy Book" -i "$2" -t 2000 -e -p -r "$id" \
+        -h "string:x-canonical-private-synchronous:galaxybook6-$1" "$3" 2>/dev/null) && echo "$id" > "$idf"
+    :
+}
+
+# ---------- microphone ----------
+builtin_mic() {  # id of the built-in microphone (SoundWire), if there is one
+    pw-dump Node 2>/dev/null | jq -r '.[] | select(.info.props."media.class"=="Audio/Source"
+        and (.info.props."node.name"|test("^alsa_input\\..*sof_sdw.*Mic"))) | .id' | head -1
+}
+mic_muted() { wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>/dev/null | grep -q MUTED; }
+mic_set() {  # 1 = mute, 0 = unmute
+    wpctl set-mute @DEFAULT_AUDIO_SOURCE@ "$1" 2>/dev/null
+    b=$(builtin_mic); [ -z "$b" ] || wpctl set-mute "$b" "$1" 2>/dev/null
+}
+mic() {
+    case ${1:-status} in
+    status) if mic_muted; then echo off; else echo on; fi; return ;;
+    toggle) if mic_muted; then m=0; else m=1; fi ;;
+    on) m=0 ;; off) m=1 ;;
+    *) exit 2 ;;
+    esac
+    mic_set $m
+    if [ $m = 1 ]; then note mic microphone-sensitivity-muted "$(say "Microphone off" "Микрофон выключен")"
+    else note mic audio-input-microphone "$(say "Microphone on" "Микрофон включён")"; fi
+}
+
+# ---------- camera ----------
+cam_blocked() { [ -e "$FLAG" ]; }
+cam_apply() {  # on|off
+    vcam=; systemctl --user -q is-enabled "$VCAM" 2>/dev/null && vcam=1
+    mkdir -p "$STATE"
+    if [ "$1" = off ]; then
+        # 1) the relay goes over to black frames while access to /dev/video0 is still open:
+        #    programs that already use the camera see black instead of a frozen picture;
+        touch "$OFF"
+        if [ -n "$vcam" ]; then systemctl --user restart "$VCAM"; sleep 1; fi
+        # 2) close access to the devices of the built-in camera (pkexec, no password in the active session);
+        pkexec "$HELPER" off || { rm -f "$OFF"; [ -z "$vcam" ] || systemctl --user restart "$VCAM"; return 1; }
+        # 3) the video instance of WirePlumber lets go of the open camera: the stream stops, the light goes out.
+        #    Sound is served by another instance and is not interrupted.
+        systemctl --user restart "$WPV"
+    else
+        pkexec "$HELPER" on || return 1
+        rm -f "$OFF"
+        systemctl --user restart "$WPV"           # find the camera again (video instance only)
+        [ -z "$vcam" ] || systemctl --user restart "$VCAM"
+    fi
+    echo "$1" > "$STATE/camera"
+}
+cam() {
+    # one switch at a time: quick presses wait for each other
+    [ "${1:-status}" = status ] || { exec 9>"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/galaxybook6-cam.lock"; flock 9; }
+    case ${1:-status} in
+    status) if cam_blocked; then echo off; else echo on; fi; return ;;
+    toggle) if cam_blocked; then w=on; else w=off; fi ;;
+    on|off) w=$1 ;;
+    *) exit 2 ;;
+    esac
+    if ! cam_apply $w; then note cam dialog-error "$(say "Camera: could not switch" "Камера: не удалось переключить")"; return 1; fi
+    if [ $w = off ]; then note cam camera-off "$(say "Camera off" "Камера выключена")"
+    else note cam camera-on "$(say "Camera on" "Камера включена")"; fi
+}
+
+# ---------- touchpad ----------
+tp_state() {  # the real state as the kernel sees it: on, off or none
+    s=none
+    for t in /sys/class/input/input*; do
+        case $(readlink "$t") in */i2c_designware.*) ;; *) continue ;; esac
+        case $(cat "$t/name" 2>/dev/null) in *" Touchpad") if [ "$(cat "$t/inhibited")" = 1 ]; then s=off; else s=on; fi ;; esac
+    done
+    echo $s
+}
+osd() {  # $1 icon, $2 icon of the fallback notification, $3 inactive, $4 text: Noctalia's on-screen display, else a notification
+    [ "$(timeout 2 noctalia msg osd-show "{\"icon\":\"$1\",\"value\":\"$4\",\"inactive\":$3}" 2>/dev/null)" = ok ] && return
+    { note touchpad "$2" "$4"; } 9>&- &     # do not wait: the next press must not depend on notifications
+}
+touchpad() {
+    [ "${1:-status}" = status ] || { exec 9>"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/galaxybook6-touchpad.lock"; flock 9; }
+    case ${1:-status} in
+    status) tp_state; return ;;
+    toggle) if [ "$(tp_state)" = off ]; then w=on; else w=off; fi ;;
+    on|off) w=$1 ;;
+    *) exit 2 ;;
+    esac
+    pkexec /usr/lib/galaxybook6-fnkeys/touchpad-switch $w; now=$(tp_state)     # show what came out, not what was asked
+    case $now in
+    on) osd device-ipad-horizontal input-touchpad-on false "$(say "Touchpad on" "Тачпад включён")" ;;
+    off) osd device-ipad-horizontal-off input-touchpad-off true "$(say "Touchpad off" "Тачпад выключен")" ;;
+    *) osd alert-circle dialog-error true "$(say "Touchpad not found" "Тачпад не найден")" ;;
+    esac
+    [ $now = $w ]
+}
+
+case ${1:-} in
+touchpad) touchpad "${2:-status}" ;;
+mic) mic "${2:-status}" ;;
+cam) cam "${2:-status}" ;;
+restore)  # the flag in /run is gone after a reboot: bring the user's choice back
+    if [ "$(cat "$STATE/camera" 2>/dev/null)" = off ] && ! cam_blocked; then cam_apply off; fi ;;
+*) sed -n '2,6s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac

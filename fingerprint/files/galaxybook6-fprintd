@@ -1,0 +1,6 @@
+#!/bin/sh
+# Galaxy Book: an fprintd started before sleep does not answer after wake-up (the reader falls asleep with USB).
+# Stop it before sleep: the first fingerprint request after wake-up starts a fresh one. Fingerprints are not touched.
+[ "$1" = pre ] || exit 0
+timeout 3 systemctl stop fprintd.service || systemctl kill -s KILL fprintd.service
+exit 0

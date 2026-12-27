@@ -1,0 +1,305 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 22:47:29 +0300
+Subject: [PATCH] Fingerprint: a late claim is given back; brightness: mark
+ changes made by the user
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/auth/fingerprint_authenticator.cpp        | 52 +++++++++++++++++--
+ src/auth/fingerprint_authenticator.h          |  3 ++
+ src/shell/control_center/tabs/monitor_tab.cpp |  2 +-
+ src/system/brightness_service.cpp             | 20 ++++++-
+ src/system/brightness_service.h               |  1 +
+ ...erprint_authenticator_integration_test.cpp | 38 ++++++++++++++
+ 6 files changed, 111 insertions(+), 5 deletions(-)
+
+diff --git a/src/auth/fingerprint_authenticator.cpp b/src/auth/fingerprint_authenticator.cpp
+index f88d8d6..cf3f03c 100644
+--- a/src/auth/fingerprint_authenticator.cpp
++++ b/src/auth/fingerprint_authenticator.cpp
+@@ -32,6 +32,7 @@ namespace {
+   constexpr auto kActivityRetryInterval = std::chrono::seconds(30);
+   constexpr int kMaxRetries = 3;
+   constexpr auto kRetryDelay = std::chrono::milliseconds(250);
++  constexpr auto kReclaimDelay = std::chrono::milliseconds(1000);
+   constexpr auto kLidPollInterval = std::chrono::milliseconds(1000);
+ 
+   enum class MatchResult {
+@@ -66,6 +67,10 @@ namespace {
+     // recreating+reclaiming. Other VerifyStart failures are permanent for this lock attempt.
+     return error.getName() == sdbus::Error::Name{"net.reactivated.Fprint.Error.ClaimDevice"};
+   }
++
++  bool isDeviceInUseError(const sdbus::Error& error) {
++    return error.getName() == sdbus::Error::Name{"net.reactivated.Fprint.Error.AlreadyInUse"};
++  }
+ } // namespace
+ 
+ FingerprintAuthenticator::FingerprintAuthenticator(SystemBus& bus, std::string lidRoot)
+@@ -174,7 +179,6 @@ void FingerprintAuthenticator::pollLid() {
+   kLog.info("lid closed: password only");
+   m_retryTimer.stop();
+   m_verifying = false;
+-  m_claiming = false;
+   releaseDevice();
+   emitStatus({}, false);
+ }
+@@ -195,7 +199,6 @@ void FingerprintAuthenticator::stop() {
+   m_retryTimer.stop();
+   m_active = false;
+   m_verifying = false;
+-  m_claiming = false;
+   // Release even after verify-disconnected: fprintd also reports libfprint's recoverable TOO_HOT
+   // cutoff that way and keeps our claim until Release or until this long-lived connection closes.
+   releaseDevice();
+@@ -258,14 +261,27 @@ void FingerprintAuthenticator::claimDevice() {
+   }
+   m_claiming = true;
+ 
++  const sdbus::IProxy* claimed = m_device.get();
+   m_device->callMethodAsync("Claim")
+       .onInterface(kDeviceInterface)
+       .withArguments(std::string{})
+-      .uponReplyInvoke([this](std::optional<sdbus::Error> e) {
++      .uponReplyInvoke([this, claimed](std::optional<sdbus::Error> e) {
++        if (claimed == m_lateDevice.get()) {
++          finishLateClaim(!e.has_value());
++          return;
++        }
+         m_claiming = false;
+         if (e.has_value()) {
+           kLog.info("could not claim fingerprint device: {}", e->what());
+           m_verifying = false;
++          // fprintd restarted or was still waking up: once more. A reader that somebody else uses is left alone.
++          if (!m_reclaimAttempted && m_active && !m_sleeping && !m_abort && !isDeviceInUseError(*e)) {
++            m_reclaimAttempted = true;
++            m_retryTimer.start(kReclaimDelay, [this] {
++              m_device.reset();
++              startVerify(false);
++            });
++          }
+           return;
+         }
+         kLog.info("claimed fingerprint device");
+@@ -282,6 +298,9 @@ void FingerprintAuthenticator::startVerify(bool isRetry) {
+   m_verifying = true;
+ 
+   if (m_device == nullptr) {
++    if (m_lateDevice != nullptr) {
++      return; // our previous claim is still on its way: finishLateClaim() gives it back and comes here again
++    }
+     if (!createDeviceProxy()) {
+       m_verifying = false;
+       return;
+@@ -339,10 +358,37 @@ void FingerprintAuthenticator::stopVerify() {
+   }
+ }
+ 
++// galaxybook6: Claim can take seconds after resume. Unlocking with the password meanwhile used to drop the proxy,
++// fprintd then granted the claim to nobody, and every later lock got "Device was already claimed".
++void FingerprintAuthenticator::finishLateClaim(bool claimed) {
++  const auto done = [this] {
++    m_lateTimer.start(std::chrono::milliseconds(1), [this] { // not from inside the proxy's own reply handler
++      m_lateDevice.reset();
++      if (m_active && m_device == nullptr) {
++        startVerify(false);
++      }
++    });
++  };
++  if (!claimed) {
++    done();
++    return;
++  }
++  m_lateDevice->callMethodAsync("Release")
++      .onInterface(kDeviceInterface)
++      .uponReplyInvoke([done](std::optional<sdbus::Error> e) {
++        kLog.info("late claim given back{}{}", e.has_value() ? ": " : "", e.has_value() ? e->what() : "");
++        done();
++      });
++}
++
+ void FingerprintAuthenticator::releaseDevice() {
+   if (m_device == nullptr) {
+     return;
+   }
++  if (std::exchange(m_claiming, false)) {
++    m_lateDevice = std::move(m_device);
++    return;
++  }
+   try {
+     m_device->callMethod("Release").onInterface(kDeviceInterface);
+     kLog.info("released fingerprint device");
+diff --git a/src/auth/fingerprint_authenticator.h b/src/auth/fingerprint_authenticator.h
+index 2eab0c2..b87641d 100644
+--- a/src/auth/fingerprint_authenticator.h
++++ b/src/auth/fingerprint_authenticator.h
+@@ -39,6 +39,7 @@ private:
+   void startVerify(bool isRetry);
+   void stopVerify();
+   void releaseDevice();
++  void finishLateClaim(bool claimed);
+   void handleVerifyStatus(const std::string& result, bool done);
+   auto parseVerifyResult(const std::string& result);
+   void armVerification();
+@@ -49,6 +50,7 @@ private:
+   SystemBus& m_bus;
+   std::unique_ptr<sdbus::IProxy> m_loginManager;
+   std::unique_ptr<sdbus::IProxy> m_device;
++  std::unique_ptr<sdbus::IProxy> m_lateDevice; // released while its Claim was still pending
+ 
+   bool m_disconnected = false;
+   std::chrono::steady_clock::time_point m_nextActivityRetry;
+@@ -58,6 +60,7 @@ private:
+ 
+   Timer m_retryTimer;
+   Timer m_lidTimer;
++  Timer m_lateTimer;
+   std::string m_lidRoot;
+   bool m_lidOpen = false;
+ 
+diff --git a/src/shell/control_center/tabs/monitor_tab.cpp b/src/shell/control_center/tabs/monitor_tab.cpp
+index e163e77..11c95ee 100644
+--- a/src/shell/control_center/tabs/monitor_tab.cpp
++++ b/src/shell/control_center/tabs/monitor_tab.cpp
+@@ -449,7 +449,7 @@ void MonitorTab::flushPendingBrightness(bool /*force*/) {
+     return;
+   }
+ 
+-  m_brightness->setBrightness(m_pendingDisplayId, m_pendingBrightness);
++  m_brightness->userSetBrightness(m_pendingDisplayId, m_pendingBrightness);
+   m_lastSentBrightness = m_pendingBrightness;
+   m_lastCommitAt = std::chrono::steady_clock::now();
+   m_ignoreStateUntil = m_lastCommitAt + kBrightnessStateHoldoff;
+diff --git a/src/system/brightness_service.cpp b/src/system/brightness_service.cpp
+index e439b9a..76d987b 100644
+--- a/src/system/brightness_service.cpp
++++ b/src/system/brightness_service.cpp
+@@ -13,6 +13,7 @@
+ #include "util/string_utils.h"
+ #include "wayland/wayland_connection.h"
+ 
++#include <cstdio>
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
+@@ -2126,6 +2127,23 @@ void BrightnessService::setResolvedCoordinates(std::optional<double> latitude, s
+   m_impl->setResolvedCoordinates(latitude, longitude);
+ }
+ 
++// galaxybook6: only keys, the bar widget and the slider count as "changed by the user"; the automatic brightness
++// of the Galaxy Book menu learns from this file and from nothing else.
++void BrightnessService::userSetBrightness(const std::string& displayId, float value) {
++  setBrightness(displayId, value);
++  const auto* display = findDisplay(displayId);
++  const char* runtime = std::getenv("XDG_RUNTIME_DIR");
++  if (display == nullptr || runtime == nullptr) {
++    return;
++  }
++  const std::string path = std::string(runtime) + "/galaxybook6-brightness-user";
++  {
++    std::ofstream out(path + ".tmp", std::ios::trunc);
++    out << displayId << ' ' << static_cast<int>(std::clamp(value, 0.0F, 1.0F) * 100.0F + 0.5F) << '\n';
++  }
++  std::rename((path + ".tmp").c_str(), path.c_str());
++}
++
+ void BrightnessService::registerIpc(IpcService& ipc, const std::function<void(BatchChangePhase)>& onBatchChange) {
+   auto resolveTargets = [this,
+                          &ipc](std::string_view token, std::vector<std::string>& ids, std::string& error) -> bool {
+@@ -2289,7 +2307,7 @@ void BrightnessService::registerIpc(IpcService& ipc, const std::function<void(Ba
+       }
+ 
+       return applyToTargets(target, [this, step, direction](const BrightnessDisplay& display) {
+-        setBrightness(display.id, display.brightness + direction * *step);
++        userSetBrightness(display.id, display.brightness + direction * *step);
+       });
+     });
+   };
+diff --git a/src/system/brightness_service.h b/src/system/brightness_service.h
+index 3145a31..d3b1a34 100644
+--- a/src/system/brightness_service.h
++++ b/src/system/brightness_service.h
+@@ -77,6 +77,7 @@ public:
+ 
+   void setAllBrightness(float value);
+   void setBrightness(const std::string& displayId, float value);
++  void userSetBrightness(const std::string& displayId, float value); // galaxybook6
+   void requestDdcRefresh();
+   void requestDdcRescan();
+   void reload(const BrightnessConfig& config, const LocationConfig& location);
+diff --git a/tests/fingerprint_authenticator_integration_test.cpp b/tests/fingerprint_authenticator_integration_test.cpp
+index 19c3b3f..c956769 100644
+--- a/tests/fingerprint_authenticator_integration_test.cpp
++++ b/tests/fingerprint_authenticator_integration_test.cpp
+@@ -5,6 +5,7 @@
+ #include "tests/test_check.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <filesystem>
+ #include <fstream>
+@@ -68,6 +69,8 @@ namespace {
+       m_device->emitSignal("VerifyStatus").onInterface(kDeviceInterface).withArguments(result, done);
+     }
+ 
++    std::atomic<int> claimDelayMs{0};
++
+     // fprintd unexports the device object when the reader is unplugged.
+     void removeDevice() { m_device->unregister(); }
+ 
+@@ -106,6 +109,7 @@ namespace {
+     std::string currentSender() const { return m_device->getCurrentlyProcessedMessage().getSender(); }
+ 
+     void claim(const std::string& sender) {
++      std::this_thread::sleep_for(std::chrono::milliseconds(claimDelayMs.load()));
+       {
+         std::scoped_lock lock(m_mutex);
+         const bool free = m_claimOwner.empty();
+@@ -391,10 +395,44 @@ namespace {
+     setLid("open");
+   }
+ 
++  // Unlock with the password while the claim is still pending: the claim must not stay behind.
++  void lateClaimIsGivenBack() {
++    FakeFprintd fake;
++    SystemBus bus;
++    FingerprintAuthenticator auth(bus, lidRoot());
++    const std::string self = bus.connection().getUniqueName();
++
++    fake.claimDelayMs = 300;
++    auth.start();
++    settle(bus);
++    auth.stop();
++    drainUntil(bus, [&] { return fake.accepted("Release", self) == 1; });
++    TEST_CHECK(fake.owner().empty());
++    TEST_CHECK(fake.calls("VerifyStart", self) == 0);
++    settle(bus);
++    fake.claimDelayMs = 0;
++    armAndWaitForVerify(auth, bus, fake, self);
++    auth.stop();
++    TEST_CHECK(fake.owner().empty());
++
++    // Locked again before the old claim has arrived: the reader still comes up.
++    fake.claimDelayMs = 300;
++    auth.start();
++    settle(bus);
++    auth.stop();
++    auth.start();
++    drainUntil(bus, [&] { return fake.accepted("VerifyStart", self) == 2; });
++    TEST_CHECK(fake.owner() == self);
++    TEST_CHECK(fake.calls("Claim", self) == fake.accepted("Claim", self));
++    auth.stop();
++    TEST_CHECK(fake.owner().empty());
++  }
++
+ } // namespace
+ 
+ int main() {
+   setLid("open");
++  lateClaimIsGivenBack();
+   closedLidKeepsReaderOff();
+   disconnectedVerifyReleasesClaimOnStop();
+   matchedVerifyReleasesClaimOnStop();

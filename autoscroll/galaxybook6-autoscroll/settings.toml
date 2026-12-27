@@ -1,0 +1,23 @@
+# Autoscroll settings. The list of mice is added automatically (any USB or Bluetooth mouse), do not write it here.
+# Changes apply as soon as the file is saved.
+# mode: "hold_progressive"   hold the wheel and move to scroll; a short press is an ordinary middle click
+#                            (open a link in a new tab, close a tab);
+#       "toggle_progressive" as in Windows: a click starts scrolling, the next click stops it
+#                            (a short middle click does NOT reach the program).
+grab = true
+trigger_button = "middle"
+mode = "hold_progressive"
+control_socket = true
+deadzone_units = 14
+full_speed_units = 320
+max_offset_units = 480
+min_speed_detents_per_second = 1.5
+max_speed_detents_per_second = 32.0
+acceleration_exponent = 1.6
+tick_hz = 120
+horizontal_scroll = true
+axis_lock = "off"
+inertia = false
+
+[foreground]
+enabled = false   # games are detected by galaxybook6-autoscroll (by process, not by window)

@@ -1,0 +1,26 @@
+#!/bin/sh
+# The privileged part of galaxybook6-tray. Started through pkexec, the rights are described in
+# /usr/share/polkit-1/actions/org.galaxybook6.tray.policy (a rule for each command).
+# Accepts only the commands and values listed below.
+set -eu
+# Text in the system language (LANG): English, or Russian for ru
+case ${LANG:-} in ru*) say() { printf '%s' "$2"; } ;; *) say() { printf '%s' "$1"; } ;; esac
+PATH=/usr/bin
+FW=/sys/class/firmware-attributes/samsung-galaxybook/attributes
+bad() { echo "$(say "galaxybook6-tray: invalid arguments" "galaxybook6-tray: недопустимые аргументы")" >&2; exit 2; }
+[ $# -eq 2 ] || bad
+case "$1:$2" in
+profile:quiet|profile:balanced|profile:performance)
+    for d in /sys/class/platform-profile/*; do
+        [ "$(cat "$d/name")" = samsung-galaxybook ] || continue
+        echo "$2" > "$d/profile"; exit 0
+    done
+    echo "$(say "samsung-galaxybook driver not found" "драйвер samsung-galaxybook не найден")" >&2; exit 1 ;;
+charge-limit:80|charge-limit:90|charge-limit:100)
+    for f in /sys/class/power_supply/BAT*/charge_control_end_threshold; do echo "$2" > "$f"; done ;;
+usb-charging:[01])
+    echo "$2" > "$FW/usb_charging/current_value" ;;
+lid-power-on:[01])
+    echo "$2" > "$FW/power_on_lid_open/current_value" ;;
+*) bad ;;
+esac

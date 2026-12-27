@@ -1,0 +1,12 @@
+[Unit]
+Description=Give the first camera number to a USB camera
+After=systemd-modules-load.service systemd-udev-trigger.service
+ConditionPathExists=/dev/v4l2loopback
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/galaxybook6-vcam/galaxybook6-camera-slot
+TimeoutStartSec=30
+
+[Install]
+WantedBy=multi-user.target

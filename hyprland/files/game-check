@@ -1,0 +1,13 @@
+#!/usr/bin/python3
+"""Is the active window a full-screen game? The answer is a call of galaxybook6_gestures.game(address, true or false).
+The same definition of a game as in autoscroll (gb6_games.py)."""
+import json, subprocess, sys
+sys.path.insert(0, '/usr/lib/galaxybook6-autoscroll')
+w = json.loads(subprocess.run(['hyprctl', '-j', 'activewindow'], capture_output=True, text=True, timeout=3).stdout or '{}')
+if w.get('address'):
+    try:
+        import gb6_games
+        yes = bool(gb6_games.classify(w))
+    except Exception:                               # the autoscroll package is not installed
+        yes = (w.get('class') or '').startswith(('steam_app_', 'gamescope')) or w.get('contentType') == 'game'
+    subprocess.run(['hyprctl', 'eval', f'galaxybook6_gestures.game("{w["address"]}", {str(yes).lower()})'], stdout=subprocess.DEVNULL, timeout=3)

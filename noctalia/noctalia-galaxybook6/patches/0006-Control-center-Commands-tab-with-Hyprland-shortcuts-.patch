@@ -1,0 +1,1138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:36:02 +0300
+Subject: [PATCH] Control center: Commands tab with Hyprland shortcuts and your
+ own actions
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ assets/translations/en.json                   |  53 ++
+ assets/translations/ru.json                   |  53 ++
+ meson.build                                   |   1 +
+ .../control_center/control_center_panel.cpp   |   2 +
+ .../control_center/control_center_panel.h     |   2 +
+ .../control_center/tabs/commands_tab.cpp      | 737 ++++++++++++++++++
+ src/shell/control_center/tabs/commands_tab.h  |  67 ++
+ src/shell/tray/tray_menu.cpp                  |  47 +-
+ src/shell/tray/tray_menu.h                    |   2 +-
+ 9 files changed, 958 insertions(+), 6 deletions(-)
+ create mode 100644 src/shell/control_center/tabs/commands_tab.cpp
+ create mode 100644 src/shell/control_center/tabs/commands_tab.h
+
+diff --git a/assets/translations/en.json b/assets/translations/en.json
+index d904c4f..8a9bace 100644
+--- a/assets/translations/en.json
++++ b/assets/translations/en.json
+@@ -353,6 +353,56 @@
+       "today": "Today",
+       "toggle-events-card": "Toggle events card"
+     },
++    "commands": {
++      "actions": "Actions",
++      "after-enter": "after Enter",
++      "confirm": "Enter — run, close the window — cancel.",
++      "do-close": "close window",
++      "do-cycle-next": "next window",
++      "do-drag": "move window",
++      "do-exec-cmd": "run a command",
++      "do-float": "floating ⇄ tiled",
++      "do-focus": "focus / switch",
++      "do-fullscreen": "fullscreen",
++      "do-layout": "tile layout",
++      "do-lua": "Lua action",
++      "do-move": "move window",
++      "do-resize": "resize",
++      "do-toggle-special": "hidden workspace",
++      "do-workspace": "workspace",
++      "done": "Done (code {code}). Enter — close the window.",
++      "group-launch": "Launch",
++      "group-system": "System",
++      "group-windows": "Windows",
++      "group-workspaces": "Workspaces",
++      "hint": "Your own actions: {path}\nExample line:\nClean pacman cache | trash | ask | sudo paccache -rk2",
++      "in-terminal": "in terminal",
++      "key-brightness-down": "Brightness −",
++      "key-brightness-up": "Brightness +",
++      "key-calculator": "Calculator",
++      "key-lmb": "Left mouse",
++      "key-mic": "Microphone",
++      "key-mute": "Mute",
++      "key-next": "Next",
++      "key-previous": "Previous",
++      "key-rmb": "Right mouse",
++      "key-space": "Space",
++      "key-volume-down": "Volume −",
++      "key-volume-up": "Volume +",
++      "key-wheel-down": "Wheel ↓",
++      "key-wheel-up": "Wheel ↑",
++      "no-actions": "No actions in the file",
++      "no-binds": "Hyprland did not answer “hyprctl -j binds”",
++      "nothing-found": "Nothing found",
++      "open-file": "Open file",
++      "other": "Other",
++      "reload": "Reload",
++      "search": "Search: key or action",
++      "shortcuts": "Shortcuts",
++      "state-off": "off",
++      "state-on": "on",
++      "will-run": "This will run:"
++    },
+     "display": {
+       "disabled": "Disabled",
+       "no-displays": "No monitors available",
+@@ -550,6 +600,7 @@
+     "tabs": {
+       "audio": "Audio",
+       "bluetooth": "Bluetooth",
++      "commands": "Commands",
+       "calendar": "Calendar",
+       "home": "Home",
+       "media": "Media",
+@@ -942,6 +993,8 @@
+   },
+   "notifications": {
+     "actions": {
++      "annotate": "Annotate",
++      "delete": "Delete",
+       "fallback": "Action",
+       "open": "Open",
+       "show-in-folder": "Show in folder"
+diff --git a/assets/translations/ru.json b/assets/translations/ru.json
+index c5c2f9b..0a1e2b0 100644
+--- a/assets/translations/ru.json
++++ b/assets/translations/ru.json
+@@ -353,6 +353,56 @@
+       "today": "Сегодня",
+       "toggle-events-card": "Переключить карту событий"
+     },
++    "commands": {
++      "actions": "Действия",
++      "after-enter": "после Enter",
++      "confirm": "Enter — выполнить, закрыть окно — отмена.",
++      "do-close": "закрыть окно",
++      "do-cycle-next": "следующее окно",
++      "do-drag": "двигать окно",
++      "do-exec-cmd": "запуск команды",
++      "do-float": "плавающее ⇄ плитка",
++      "do-focus": "фокус / переключение",
++      "do-fullscreen": "полный экран",
++      "do-layout": "раскладка плиток",
++      "do-lua": "действие Lua",
++      "do-move": "переместить окно",
++      "do-resize": "менять размер",
++      "do-toggle-special": "скрытый стол",
++      "do-workspace": "стол",
++      "done": "Готово (код {code}). Enter — закрыть окно.",
++      "group-launch": "Запуск",
++      "group-system": "Система",
++      "group-windows": "Окна",
++      "group-workspaces": "Столы",
++      "hint": "Свои действия: {path}\nПример строки:\nОчистить кэш pacman | trash | ask | sudo paccache -rk2",
++      "in-terminal": "в терминале",
++      "key-brightness-down": "Яркость −",
++      "key-brightness-up": "Яркость +",
++      "key-calculator": "Калькулятор",
++      "key-lmb": "ЛКМ",
++      "key-mic": "Микрофон",
++      "key-mute": "Без звука",
++      "key-next": "Следующий",
++      "key-previous": "Предыдущий",
++      "key-rmb": "ПКМ",
++      "key-space": "Пробел",
++      "key-volume-down": "Громкость −",
++      "key-volume-up": "Громкость +",
++      "key-wheel-down": "колесо ↓",
++      "key-wheel-up": "колесо ↑",
++      "no-actions": "В файле нет действий",
++      "no-binds": "Hyprland не ответил на «hyprctl -j binds»",
++      "nothing-found": "Ничего не найдено",
++      "open-file": "Открыть файл",
++      "other": "Другое",
++      "reload": "Перечитать",
++      "search": "Поиск: клавиша или действие",
++      "shortcuts": "Сочетания",
++      "state-off": "выкл",
++      "state-on": "вкл",
++      "will-run": "Будет выполнено:"
++    },
+     "display": {
+       "disabled": "Отключено",
+       "no-displays": "Нет доступных мониторов",
+@@ -550,6 +600,7 @@
+     "tabs": {
+       "audio": "Аудио",
+       "bluetooth": "Bluetooth",
++      "commands": "Команды",
+       "calendar": "Календарь",
+       "home": "Главная",
+       "media": "Медиа",
+@@ -942,6 +993,8 @@
+   },
+   "notifications": {
+     "actions": {
++      "annotate": "Редактировать",
++      "delete": "Удалить",
+       "fallback": "Действие",
+       "open": "Открыть",
+       "show-in-folder": "Показать в папке"
+diff --git a/meson.build b/meson.build
+index b8653f1..16a7139 100644
+--- a/meson.build
++++ b/meson.build
+@@ -625,6 +625,7 @@ _noctalia_sources = files(
+   'src/shell/control_center/tabs/bluetooth_tab.cpp',
+   'src/shell/control_center/control_center_panel.cpp',
+   'src/shell/control_center/tabs/monitor_tab.cpp',
++  'src/shell/control_center/tabs/commands_tab.cpp',
+   'src/shell/control_center/tabs/media_tab.cpp',
+   'src/shell/control_center/tabs/network_tab.cpp',
+   'src/shell/control_center/tabs/notifications_tab.cpp',
+diff --git a/src/shell/control_center/control_center_panel.cpp b/src/shell/control_center/control_center_panel.cpp
+index 815a9a5..169beca 100644
+--- a/src/shell/control_center/control_center_panel.cpp
++++ b/src/shell/control_center/control_center_panel.cpp
+@@ -10,6 +10,7 @@
+ #include "render/core/renderer.h"
+ #include "render/scene/input_area.h"
+ #include "render/scene/node.h"
++#include "shell/control_center/tabs/commands_tab.h" // galaxybook6
+ #include "shell/control_center/tabs/screen_time_tab.h"
+ #include "shell/panel/panel_button_style.h"
+ #include "shell/panel/panel_manager.h"
+@@ -73,6 +74,7 @@ ControlCenterPanel::ControlCenterPanel(const ControlCenterServices& services) {
+   m_tabs[tabIndex(TabId::System)] = std::make_unique<SystemTab>(services.sysmon);
+   m_tabs[tabIndex(TabId::ScreenTime)] = std::make_unique<ScreenTimeTab>(services.screenTime, services.config);
+   m_tabs[tabIndex(TabId::Power)] = std::make_unique<PowerTab>(services.upower, services.powerProfiles);
++  m_tabs[tabIndex(TabId::Commands)] = std::make_unique<CommandsTab>(); // galaxybook6
+   m_tabButtons.fill(nullptr);
+   m_tabContainers.fill(nullptr);
+   m_tabHeaderActions.fill(nullptr);
+diff --git a/src/shell/control_center/control_center_panel.h b/src/shell/control_center/control_center_panel.h
+index 2c4a2c8..ac76bc6 100644
+--- a/src/shell/control_center/control_center_panel.h
++++ b/src/shell/control_center/control_center_panel.h
+@@ -119,6 +119,7 @@ private:
+     Notifications,
+     ScreenTime,
+     Power,
++    Commands, // galaxybook6
+     Count,
+   };
+ 
+@@ -143,6 +144,7 @@ private:
+       {TabId::Calendar, "calendar", "control-center.tabs.calendar", "calendar-event"},
+       {TabId::Notifications, "notifications", "control-center.tabs.notifications", "bell"},
+       {TabId::ScreenTime, "screen-time", "control-center.tabs.screen-time", "hourglass"},
++      {TabId::Commands, "commands", "control-center.tabs.commands", "command"}, // galaxybook6
+   }};
+ 
+   void selectTab(TabId tab, bool animated = false);
+diff --git a/src/shell/control_center/tabs/commands_tab.cpp b/src/shell/control_center/tabs/commands_tab.cpp
+new file mode 100644
+index 0000000..cb2bebf
+--- /dev/null
++++ b/src/shell/control_center/tabs/commands_tab.cpp
+@@ -0,0 +1,737 @@
++// galaxybook6: the Commands tab. See commands_tab.h.
++#include "shell/control_center/tabs/commands_tab.h"
++
++#include "core/log.h"
++#include "core/timer_manager.h"
++#include "i18n/i18n.h"
++#include "render/core/renderer.h"
++#include "shell/panel/panel_manager.h"
++#include "system/process.h"
++#include "ui/builders.h"
++#include "ui/controls/input.h"
++#include "ui/controls/scroll_view.h"
++#include "ui/controls/segmented.h"
++#include "ui/palette.h"
++
++#include <nlohmann/json.hpp>
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <map>
++#include <memory>
++#include <string>
++
++using namespace control_center;
++
++namespace {
++
++  constexpr Logger kLog("commands-tab");
++
++  // Groups in the labels file: English names (Russian ones are understood too); translated on screen.
++  const std::array<const char*, 4> kGroups{"Windows", "Workspaces", "Launch", "System"};
++
++  std::string canonicalGroup(const std::string& in) {
++    static const std::map<std::string, std::string> ru{
++        {"Окна", "Windows"}, {"Столы", "Workspaces"}, {"Запуск", "Launch"}, {"Система", "System"}
++    };
++    const auto it = ru.find(in);
++    return it != ru.end() ? it->second : in;
++  }
++
++  std::string trc(const std::string& key) { return i18n::tr("control-center.commands." + key); }
++
++  std::string groupTitle(const std::string& group) {
++    if (std::ranges::none_of(kGroups, [&](const char* g) { return group == g; })) {
++      return group;
++    }
++    std::string key = group;
++    key[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(key[0])));
++    return trc("group-" + key);
++  }
++
++  bool russian() { return i18n::Service::instance().language().starts_with("ru"); }
++
++  // The last field " | ru: Title" is an optional Russian translation: return it and cut it from the line.
++  std::string takeRussian(std::string& line) {
++    const auto at = line.rfind(" | ru: ");
++    if (at == std::string::npos) {
++      return {};
++    }
++    std::string out = line.substr(at + 7);
++    line = line.substr(0, at);
++    return out;
++  }
++
++  std::filesystem::path configDir() {
++    const char* xdg = std::getenv("XDG_CONFIG_HOME");
++    const char* home = std::getenv("HOME");
++    return ((xdg != nullptr && *xdg != '\0') ? std::filesystem::path(xdg)
++                                             : std::filesystem::path(home != nullptr ? home : "") / ".config")
++        / "noctalia";
++  }
++
++  std::filesystem::path actionsPath() { return configDir() / "galaxybook6-actions.conf"; }
++  std::filesystem::path keysPath() { return configDir() / "galaxybook6-keys.conf"; }
++
++  std::string trim(std::string s) {
++    const auto b = s.find_first_not_of(" \t\r\n");
++    if (b == std::string::npos) {
++      return {};
++    }
++    const auto e = s.find_last_not_of(" \t\r\n");
++    return s.substr(b, e - b + 1);
++  }
++
++  std::vector<std::string> splitFields(const std::string& line, std::size_t maxFields) {
++    std::vector<std::string> out;
++    std::size_t pos = 0;
++    while (out.size() + 1 < maxFields) {
++      const auto bar = line.find(" | ", pos);
++      if (bar == std::string::npos) {
++        break;
++      }
++      out.push_back(trim(line.substr(pos, bar - pos)));
++      pos = bar + 3;
++    }
++    out.push_back(trim(line.substr(pos)));
++    return out;
++  }
++
++  // Lower case for the search: ASCII and Russian letters (UTF-8).
++  std::string lower(const std::string& in) {
++    std::string out;
++    out.reserve(in.size());
++    for (std::size_t i = 0; i < in.size(); ++i) {
++      const auto c = static_cast<unsigned char>(in[i]);
++      if (c < 0x80) {
++        out.push_back(static_cast<char>(std::tolower(c)));
++      } else if (c == 0xD0 && i + 1 < in.size()) {
++        const auto n = static_cast<unsigned char>(in[i + 1]);
++        if (n >= 0x90 && n <= 0x9F) { // first half of the Russian capitals
++          out.push_back(static_cast<char>(0xD0));
++          out.push_back(static_cast<char>(n + 0x20));
++        } else if (n >= 0xA0 && n <= 0xAF) { // second half
++          out.push_back(static_cast<char>(0xD1));
++          out.push_back(static_cast<char>(n - 0x20));
++        } else if (n == 0x81) { // capital Yo
++          out.push_back(static_cast<char>(0xD1));
++          out.push_back(static_cast<char>(0x91));
++        } else {
++          out.push_back(static_cast<char>(c));
++          out.push_back(static_cast<char>(n));
++        }
++        ++i;
++      } else {
++        out.push_back(static_cast<char>(c));
++      }
++    }
++    return out;
++  }
++
++  // Dictionary key such as SUPER+SHIFT+LEFT: modifiers in the order SUPER CTRL ALT SHIFT, no spaces, upper case.
++  std::string normKey(const std::string& in) {
++    std::string s;
++    for (char c : in) {
++      if (c != ' ') {
++        s.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
++      }
++    }
++    std::vector<std::string> parts;
++    std::size_t pos = 0;
++    while (true) {
++      const auto plus = s.find('+', pos);
++      if (plus == std::string::npos || plus + 1 == s.size()) {
++        parts.push_back(s.substr(pos));
++        break;
++      }
++      parts.push_back(s.substr(pos, plus - pos));
++      pos = plus + 1;
++    }
++    const std::string key = parts.back();
++    parts.pop_back();
++    std::string out;
++    for (const char* mod : {"SUPER", "CTRL", "ALT", "SHIFT"}) {
++      for (const auto& p : parts) {
++        if (p == mod || (std::string(mod) == "CTRL" && p == "CONTROL")) {
++          out += mod;
++          out += '+';
++          break;
++        }
++      }
++    }
++    return out + key;
++  }
++
++  std::string keyName(const std::string& key) {
++    static const std::map<std::string, std::string> names{
++        {"Left", "←"},
++        {"Right", "→"},
++        {"Up", "↑"},
++        {"Down", "↓"},
++        {"Return", "Enter"},
++        {"Escape", "Esc"},
++        {"Space", "@key-space"},
++        {"period", "."},
++        {"Minus", "−"},
++        {"Plus", "+"},
++        {"KP_Subtract", "Num −"},
++        {"KP_Add", "Num +"},
++        {"mouse:272", "@key-lmb"},
++        {"mouse:273", "@key-rmb"},
++        {"mouse_up", "@key-wheel-up"},
++        {"mouse_down", "@key-wheel-down"},
++        {"XF86AudioRaiseVolume", "@key-volume-up"},
++        {"XF86AudioLowerVolume", "@key-volume-down"},
++        {"XF86AudioMute", "@key-mute"},
++        {"XF86AudioMicMute", "@key-mic"},
++        {"XF86AudioPlay", "Play"},
++        {"XF86AudioPause", "Pause"},
++        {"XF86AudioNext", "@key-next"},
++        {"XF86AudioPrev", "@key-previous"},
++        {"XF86MonBrightnessUp", "@key-brightness-up"},
++        {"XF86MonBrightnessDown", "@key-brightness-down"},
++        {"XF86Calculator", "@key-calculator"},
++    };
++    const auto it = names.find(key);
++    if (it == names.end()) {
++      return key;
++    }
++    return it->second.starts_with("@") ? trc(it->second.substr(1)) : it->second; // "@" marks a translation key
++  }
++
++  std::string fallbackText(const std::string& dispatcher) {
++    static const std::map<std::string, std::string> texts{
++        {"focus", "do-focus"},
++        {"move", "do-move"},
++        {"close", "do-close"},
++        {"float", "do-float"},
++        {"fullscreen", "do-fullscreen"},
++        {"layout", "do-layout"},
++        {"cycle_next", "do-cycle-next"},
++        {"drag", "do-drag"},
++        {"resize", "do-resize"},
++        {"toggle_special", "do-toggle-special"},
++        {"workspace", "do-workspace"},
++        {"exec_cmd", "do-exec-cmd"},
++    };
++    const auto it = texts.find(dispatcher);
++    return trc(it != texts.end() ? it->second : "do-lua");
++  }
++
++  std::string fallbackGroup(const std::string& dispatcher, const std::string& key) {
++    if (key.starts_with("XF86")) {
++      return "System";
++    }
++    if (dispatcher == "toggle_special" || dispatcher == "workspace") {
++      return "Workspaces";
++    }
++    if (dispatcher == "exec_cmd") {
++      return "Launch";
++    }
++    return "Windows";
++  }
++
++  const char* kActionsHeadEn =
++      "# Noctalia (galaxybook6): actions for the Commands tab of the control center.\n"
++      "# One line is one button. Fields are separated by \" | \" (space, bar, space):\n"
++      "#   Title | icon | mode | command | ru: Russian title (optional) | ? state check (optional)\n"
++      "# Icon is a Tabler Icons name (tabler.io/icons), for example terminal-2, volume, shield.\n"
++      "# Mode:\n"
++      "#   run  - run in the background;\n"
++      "#   term - run in a terminal, the window waits for Enter at the end;\n"
++      "#   ask  - open a terminal, show the command and run it only after Enter.\n"
++      "# State check: a command, exit code 0 means on, anything else means off.\n"
++      "# Run root commands in term or ask mode with sudo: the terminal asks for the password.\n"
++      "# Example of your own line:\n"
++      "#   Clean pacman cache | trash | ask | sudo paccache -rk2\n";
++
++  const char* kActionsHeadRu =
++      "# Noctalia (galaxybook6): действия вкладки «Команды» центра управления.\n"
++      "# Одна строка — одна кнопка. Поля через \" | \" (пробел, черта, пробел):\n"
++      "#   Название | значок | режим | команда | ru: русское название | ? проверка состояния (последние два необязательны)\n"
++      "# Значок — имя из Tabler Icons (tabler.io/icons), например terminal-2, volume, shield.\n"
++      "# Режим:\n"
++      "#   run  — выполнить в фоне;\n"
++      "#   term — выполнить в терминале, окно ждёт Enter в конце;\n"
++      "#   ask  — открыть терминал, показать команду и выполнить только после Enter.\n"
++      "# Проверка состояния: команда, код 0 — «вкл», иначе «выкл».\n"
++      "# Команды с root запускайте в режиме term или ask через sudo — пароль спросит терминал.\n"
++      "# Пример своей строки:\n"
++      "#   Очистить кэш pacman | trash | ask | sudo paccache -rk2\n";
++
++  const char* kDefaultActions =
++      "\n"
++      "Restart audio | volume | run | systemctl --user restart pipewire pipewire-pulse wireplumber | ru: Перезапустить звук\n"
++      "Restart Noctalia | reload | run | pkill -x -u \"$USER\" noctalia; while pgrep -x -u \"$USER\" noctalia "
++      ">/dev/null; do sleep 0.2; done; setsid -f noctalia >/dev/null 2>&1 | ru: Перезапустить Noctalia\n"
++      "Update system | download | ask | paru -Syu | ru: Обновить систему\n";
++
++} // namespace
++
++std::unique_ptr<Flex> CommandsTab::create() {
++  const float scale = contentScale();
++  auto tab = ui::column({.out = &m_root, .align = FlexAlign::Stretch, .gap = Style::spaceMd * scale});
++
++  tab->addChild(ui::segmented({
++      .out = &m_switch,
++      .options = std::vector<ui::SegmentedOption>{{.label = trc("shortcuts"), .glyph = "keyboard"},
++                                                  {.label = trc("actions"), .glyph = "terminal-2"}},
++      .selectedIndex = m_page,
++      .scale = scale,
++      .equalSegmentWidths = true,
++      .onChange =
++          [this](std::size_t index) {
++            m_page = index;
++            if (m_search != nullptr) {
++              m_search->setVisible(m_page == 0);
++            }
++            if (m_page == 1) {
++              reloadData();
++            }
++            m_dirty = true;
++            PanelManager::instance().requestLayout();
++          },
++  }));
++
++  tab->addChild(ui::input({
++      .out = &m_search,
++      .value = m_query,
++      .placeholder = trc("search"),
++      .fontSize = Style::fontSizeBody * scale,
++      .controlHeight = Style::controlHeight * scale,
++      .clearButtonEnabled = true,
++      .visible = m_page == 0,
++      .onChange =
++          [this](const std::string& text) {
++            m_query = text;
++            m_dirty = true;
++            PanelManager::instance().requestLayout();
++          },
++  }));
++
++  auto scroll = ui::scrollView({
++      .out = &m_scroll,
++      .contentScale = scale,
++      .scrollbarVisible = true,
++      .viewportPaddingH = 0.0F,
++      .viewportPaddingV = 0.0F,
++      .flexGrow = 1.0F,
++      .configure =
++          [](ScrollView& view) {
++            view.clearFill();
++            view.clearBorder();
++          },
++  });
++  m_list = scroll->content();
++  m_list->setDirection(FlexDirection::Vertical);
++  m_list->setAlign(FlexAlign::Stretch);
++  m_list->setGap(Style::spaceMd * scale);
++  tab->addChild(std::move(scroll));
++
++  m_dirty = true;
++  return tab;
++}
++
++void CommandsTab::setActive(bool active) {
++  if (active) {
++    reloadData();
++    m_dirty = true;
++  }
++}
++
++void CommandsTab::onClose() {
++  m_root = nullptr;
++  m_switch = nullptr;
++  m_search = nullptr;
++  m_scroll = nullptr;
++  m_list = nullptr;
++}
++
++void CommandsTab::reloadData() {
++  // --- shortcuts ---
++  std::map<std::string, std::pair<std::string, std::string>> dict; // key -> (group, text)
++  {
++    std::ifstream in(keysPath());
++    std::string line;
++    while (std::getline(in, line)) {
++      line = trim(line);
++      if (line.empty() || line.front() == '#') {
++        continue;
++      }
++      const std::string ruText = takeRussian(line);
++      auto f = splitFields(line, 3);
++      if (f.size() == 3) {
++        dict[normKey(f[0])] = {canonicalGroup(f[1]), russian() && !ruText.empty() ? ruText : f[2]};
++      }
++    }
++  }
++
++  m_shortcuts.clear();
++  m_error.clear();
++  const auto res = process::runSyncWithTimeout({"hyprctl", "-j", "binds"}, std::chrono::milliseconds(1500));
++  nlohmann::json binds;
++  try {
++    binds = nlohmann::json::parse(res.out);
++  } catch (...) {
++    binds = nlohmann::json::array();
++  }
++  if (!binds.is_array() || binds.empty()) {
++    m_error = trc("no-binds");
++  }
++  static const std::array<std::pair<int, const char*>, 4> kMods{
++      {{64, "SUPER"}, {4, "CTRL"}, {8, "ALT"}, {1, "SHIFT"}}
++  };
++  static const std::array<std::pair<int, const char*>, 4> kModNames{
++      {{64, "Super"}, {4, "Ctrl"}, {8, "Alt"}, {1, "Shift"}}
++  };
++  std::vector<std::string> seen;
++  for (const auto& b : binds) {
++    if (!b.is_object()) {
++      continue;
++    }
++    const int mask = b.value("modmask", 0);
++    std::string key = b.value("key", std::string{});
++    const int code = b.value("keycode", 0);
++    if (key.empty()) {
++      if (code >= 10 && code <= 19) {
++        key = code == 19 ? "0" : std::to_string(code - 9);
++      } else if (code == 82) {
++        key = "KP_Subtract";
++      } else if (code == 86) {
++        key = "KP_Add";
++      } else {
++        key = "code:" + std::to_string(code);
++      }
++    }
++    std::string norm;
++    std::string pretty;
++    for (std::size_t i = 0; i < kMods.size(); ++i) {
++      if ((mask & kMods[i].first) != 0) {
++        norm += std::string(kMods[i].second) + "+";
++        pretty += std::string(kModNames[i].second) + "+";
++      }
++    }
++    norm = normKey(norm + key);
++    pretty += keyName(key);
++    if (std::ranges::contains(seen, norm)) {
++      continue;
++    }
++    seen.push_back(norm);
++
++    std::string dispatcher = b.value("dispatcher", std::string{});
++    if (const auto open = dispatcher.find('('); open != std::string::npos && dispatcher.ends_with(")")) {
++      dispatcher = dispatcher.substr(open + 1, dispatcher.size() - open - 2);
++    } else if (dispatcher.starts_with("function")) {
++      dispatcher = "function";
++    }
++    Shortcut s{.keys = pretty};
++    if (const auto it = dict.find(norm); it != dict.end()) {
++      if (it->second.first == "-") {
++        continue; // hidden by the dictionary
++      }
++      s.group = it->second.first;
++      s.text = it->second.second;
++    } else {
++      const std::string desc = b.value("description", std::string{});
++      s.group = fallbackGroup(dispatcher, key);
++      s.text = !desc.empty() ? desc : fallbackText(dispatcher);
++    }
++    m_shortcuts.push_back(std::move(s));
++  }
++
++  // --- actions ---
++  if (!std::filesystem::exists(actionsPath())) {
++    std::error_code ec;
++    std::filesystem::create_directories(actionsPath().parent_path(), ec);
++    std::ofstream(actionsPath()) << (russian() ? kActionsHeadRu : kActionsHeadEn) << kDefaultActions;
++  }
++  m_actions.clear();
++  {
++    std::ifstream in(actionsPath());
++    std::string line;
++    while (std::getline(in, line)) {
++      line = trim(line);
++      if (line.empty() || line.front() == '#') {
++        continue;
++      }
++      Action a;
++      if (const auto q = line.rfind(" | ? "); q != std::string::npos) {
++        a.stateCommand = trim(line.substr(q + 5));
++        line = line.substr(0, q);
++      }
++      const std::string ruTitle = takeRussian(line);
++      auto f = splitFields(line, 4);
++      if (f.size() != 4 || f[0].empty() || f[3].empty()) {
++        kLog.warn("{}: skipped line \"{}\"", actionsPath().string(), line);
++        continue;
++      }
++      a.title = russian() && !ruTitle.empty() ? ruTitle : f[0];
++      a.glyph = f[1].empty() ? "terminal-2" : f[1];
++      a.mode = f[2];
++      a.command = f[3];
++      m_actions.push_back(std::move(a));
++    }
++  }
++  m_actionStates.clear();
++  for (const auto& a : m_actions) {
++    m_actionStates.push_back(actionState(a));
++  }
++  m_dirty = true;
++}
++
++std::string CommandsTab::actionState(const Action& action) const {
++  if (action.stateCommand.empty()) {
++    return {};
++  }
++  const auto r = process::runSyncWithTimeout({"sh", "-c", action.stateCommand}, std::chrono::milliseconds(700));
++  return (r.exitCode == 0 && !r.timedOut) ? "on" : "off";
++}
++
++void CommandsTab::runAction(const Action& action) {
++  bool ok = false;
++  if (action.mode == "term" || action.mode == "ask") {
++    // The texts are parameters $2..$4, not part of the script: quotes in a translation cannot break it.
++    const std::string body = action.mode == "ask"
++        ? "printf '%s\\n\\n  %s\\n\\n%s' \"$2\" \"$1\" \"$3\"; "
++          "read _ && sh -c \"$1\"; rc=$?; echo; printf '%s' \"$4\" | sed \"s/{code}/$rc/\"; read _"
++        : "sh -c \"$1\"; rc=$?; echo; printf '%s' \"$4\" | sed \"s/{code}/$rc/\"; read _";
++    ok = process::runAsync({"kitty", "--title", "Noctalia: " + action.title, "sh", "-c", body, "sh", action.command,
++                            trc("will-run"), trc("confirm") + " ", trc("done") + " "});
++  } else {
++    ok = process::runAsync({"sh", "-c", action.command});
++  }
++  kLog.info("action «{}» ({}) {}", action.title, action.mode, ok ? "started" : "failed to start");
++  if (!action.stateCommand.empty()) {
++    // Read the state again a little later (a service does not start at once).
++    m_stateTimer.start(std::chrono::milliseconds(2500), [this] {
++      if (m_list == nullptr) {
++        return;
++      }
++      for (std::size_t i = 0; i < m_actions.size() && i < m_actionStates.size(); ++i) {
++        m_actionStates[i] = actionState(m_actions[i]);
++      }
++      m_dirty = true;
++      PanelManager::instance().requestLayout();
++    });
++  }
++}
++
++void CommandsTab::rebuildList() {
++  if (m_list == nullptr) {
++    return;
++  }
++  while (!m_list->children().empty()) {
++    m_list->removeChild(m_list->children().back().get());
++  }
++  const float scale = contentScale();
++  if (m_page == 0) {
++    rebuildShortcuts(scale);
++  } else {
++    rebuildActions(scale);
++  }
++}
++
++void CommandsTab::rebuildShortcuts(float scale) {
++  const std::string q = lower(trim(m_query));
++  const float keyWidth = 190.0F * scale;
++  bool any = false;
++  for (const char* group : kGroups) {
++    std::unique_ptr<Flex> card;
++    for (const auto& s : m_shortcuts) {
++      if (s.group != group) {
++        continue;
++      }
++      if (!q.empty() && lower(s.keys + " " + s.text + " " + groupTitle(s.group)).find(q) == std::string::npos) {
++        continue;
++      }
++      if (card == nullptr) {
++        card = ui::column({.configure = [scale, opacity = panelCardOpacity()](Flex& section) {
++          applySectionCardStyle(section, scale, opacity);
++          section.setGap(Style::spaceSm * scale);
++        }});
++        card->addChild(makeCardHeaderRow(groupTitle(group), scale));
++      }
++      card->addChild(ui::row(
++          {.align = FlexAlign::Center, .gap = Style::spaceMd * scale},
++          ui::label({
++              .text = s.keys,
++              .fontSize = Style::fontSizeBody * scale,
++              .fontWeight = FontWeight::Bold,
++              .color = colorSpecFromRole(ColorRole::Primary),
++              .width = keyWidth,
++              .minWidth = keyWidth,
++              .maxLines = 1,
++          }),
++          ui::label({
++              .text = s.text,
++              .fontSize = Style::fontSizeBody * scale,
++              .color = colorSpecFromRole(ColorRole::OnSurface),
++              .maxLines = 2,
++              .flexGrow = 1.0F,
++          })
++      ));
++    }
++    // groups that are not in kGroups are not lost
++    if (card != nullptr) {
++      any = true;
++      m_list->addChild(std::move(card));
++    }
++  }
++  std::unique_ptr<Flex> other;
++  for (const auto& s : m_shortcuts) {
++    if (std::ranges::any_of(kGroups, [&](const char* g) { return s.group == g; })) {
++      continue;
++    }
++    if (!q.empty() && lower(s.keys + " " + s.text + " " + groupTitle(s.group)).find(q) == std::string::npos) {
++      continue;
++    }
++    if (other == nullptr) {
++      other = ui::column({.configure = [scale, opacity = panelCardOpacity()](Flex& section) {
++        applySectionCardStyle(section, scale, opacity);
++        section.setGap(Style::spaceSm * scale);
++      }});
++      other->addChild(makeCardHeaderRow(trc("other"), scale));
++    }
++    other->addChild(ui::row(
++        {.align = FlexAlign::Center, .gap = Style::spaceMd * scale},
++        ui::label({.text = s.keys,
++                   .fontSize = Style::fontSizeBody * scale,
++                   .fontWeight = FontWeight::Bold,
++                   .color = colorSpecFromRole(ColorRole::Primary),
++                   .width = keyWidth,
++                   .minWidth = keyWidth,
++                   .maxLines = 1}),
++        ui::label({.text = s.group + ": " + s.text,
++                   .fontSize = Style::fontSizeBody * scale,
++                   .color = colorSpecFromRole(ColorRole::OnSurface),
++                   .maxLines = 2,
++                   .flexGrow = 1.0F})
++    ));
++  }
++  if (other != nullptr) {
++    any = true;
++    m_list->addChild(std::move(other));
++  }
++  if (!any) {
++    m_list->addChild(ui::label({
++        .text = !m_error.empty() ? m_error : trc("nothing-found"),
++        .fontSize = Style::fontSizeBody * scale,
++        .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
++    }));
++  }
++}
++
++void CommandsTab::rebuildActions(float scale) {
++  auto card = ui::column({.configure = [scale, opacity = panelCardOpacity()](Flex& section) {
++    applySectionCardStyle(section, scale, opacity);
++    section.setGap(Style::spaceSm * scale);
++  }});
++  for (std::size_t i = 0; i < m_actions.size(); ++i) {
++    const auto& a = m_actions[i];
++    const std::string state = i < m_actionStates.size() ? m_actionStates[i] : std::string{};
++    std::string hint = a.mode == "ask" ? trc("after-enter") : a.mode == "term" ? trc("in-terminal") : std::string{};
++    card->addChild(ui::row(
++        {.align = FlexAlign::Center, .gap = Style::spaceMd * scale},
++        ui::button({
++            .text = a.title,
++            .glyph = a.glyph,
++            .fontSize = Style::fontSizeBody * scale,
++            .glyphSize = Style::fontSizeTitle * scale,
++            .controlHeight = Style::controlHeight * scale,
++            .contentAlign = ButtonContentAlign::Start,
++            .variant = ButtonVariant::Default,
++            .tooltip = a.command,
++            .flexGrow = 1.0F,
++            .onClick = [this, i] {
++              if (i < m_actions.size()) {
++                runAction(m_actions[i]);
++              }
++            },
++        }),
++        ui::label({
++            .text = !state.empty() ? trc("state-" + state) : hint,
++            .fontSize = Style::fontSizeCaption * scale,
++            .fontWeight = state == "on" ? FontWeight::Bold : FontWeight::Normal,
++            .color = colorSpecFromRole(state == "on" ? ColorRole::Primary : ColorRole::OnSurfaceVariant),
++            .width = 96.0F * scale,
++            .minWidth = 96.0F * scale,
++            .maxLines = 1,
++        })
++    ));
++  }
++  if (m_actions.empty()) {
++    card->addChild(ui::label({
++        .text = trc("no-actions"),
++        .fontSize = Style::fontSizeBody * scale,
++        .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
++    }));
++  }
++  m_list->addChild(std::move(card));
++
++  auto info = ui::column({.configure = [scale, opacity = panelCardOpacity()](Flex& section) {
++    applySectionCardStyle(section, scale, opacity);
++    section.setGap(Style::spaceSm * scale);
++  }});
++  info->addChild(ui::label({
++      .text = i18n::tr("control-center.commands.hint", "path", actionsPath().string()),
++      .fontSize = Style::fontSizeCaption * scale,
++      .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
++      .maxLines = 4,
++  }));
++  info->addChild(ui::row(
++      {.align = FlexAlign::Center, .gap = Style::spaceSm * scale},
++      ui::button({
++          .text = trc("open-file"),
++          .glyph = "edit",
++          .fontSize = Style::fontSizeCaption * scale,
++          .controlHeight = Style::controlHeightSm * scale,
++          .variant = ButtonVariant::Outline,
++          .onClick = [] { (void)process::runAsync({"xdg-open", actionsPath().string()}); },
++      }),
++      ui::button({
++          .text = trc("reload"),
++          .glyph = "refresh",
++          .fontSize = Style::fontSizeCaption * scale,
++          .controlHeight = Style::controlHeightSm * scale,
++          .variant = ButtonVariant::Outline,
++          .onClick =
++              [this] {
++                reloadData();
++                PanelManager::instance().requestLayout();
++              },
++      })
++  ));
++  m_list->addChild(std::move(info));
++}
++
++void CommandsTab::doLayout(Renderer& renderer, float contentWidth, float bodyHeight) {
++  if (m_root == nullptr) {
++    return;
++  }
++  if (m_dirty) {
++    m_dirty = false;
++    rebuildList();
++  }
++  m_width = contentWidth;
++  m_root->setSize(contentWidth, bodyHeight);
++  m_root->layout(renderer);
++  if (m_scroll != nullptr && m_list != nullptr) {
++    const float w = std::max(1.0F, m_scroll->contentViewportWidth());
++    for (const auto& child : m_list->children()) {
++      if (auto* flex = dynamic_cast<Flex*>(child.get()); flex != nullptr) {
++        flex->setMinWidth(w);
++      }
++    }
++  }
++  m_root->layout(renderer);
++}
++
++void CommandsTab::doUpdate(Renderer& /*renderer*/) {
++  if (m_dirty) {
++    PanelManager::instance().requestLayout();
++  }
++}
+diff --git a/src/shell/control_center/tabs/commands_tab.h b/src/shell/control_center/tabs/commands_tab.h
+new file mode 100644
+index 0000000..7eaf3cb
+--- /dev/null
++++ b/src/shell/control_center/tabs/commands_tab.h
+@@ -0,0 +1,67 @@
++#pragma once
++
++// galaxybook6: the Commands tab: Hyprland shortcuts (from `hyprctl -j binds`) and the actions from
++// ~/.config/noctalia/galaxybook6-actions.conf. To hide it: [control_center] hidden_tabs = ["commands"].
++
++#include "core/timer_manager.h"
++#include "shell/control_center/tab.h"
++
++#include <string>
++#include <vector>
++
++class Button;
++class Flex;
++class Input;
++class Label;
++class Renderer;
++class ScrollView;
++class Segmented;
++
++class CommandsTab : public Tab {
++public:
++  CommandsTab() = default;
++
++  std::unique_ptr<Flex> create() override;
++  void setActive(bool active) override;
++  void onClose() override;
++
++  struct Shortcut {
++    std::string keys;  // «Super+Shift+←»
++    std::string group; // Windows / Workspaces / Launch / System
++    std::string text;
++  };
++
++  struct Action {
++    std::string title;
++    std::string glyph;
++    std::string mode; // run | term | ask
++    std::string command;
++    std::string stateCommand;
++  };
++
++private:
++  void doLayout(Renderer& renderer, float contentWidth, float bodyHeight) override;
++  void doUpdate(Renderer& renderer) override;
++
++  void reloadData();
++  void rebuildList();
++  void rebuildShortcuts(float scale);
++  void rebuildActions(float scale);
++  void runAction(const Action& action);
++  std::string actionState(const Action& action) const;
++
++  Flex* m_root = nullptr;
++  Segmented* m_switch = nullptr;
++  Input* m_search = nullptr;
++  ScrollView* m_scroll = nullptr;
++  Flex* m_list = nullptr;
++  std::vector<Shortcut> m_shortcuts;
++  std::vector<Action> m_actions;
++  std::vector<std::string> m_actionStates;
++  std::string m_error;
++  std::size_t m_page = 0;
++  std::string m_query;
++  bool m_dirty = true;
++  float m_width = 0.0F;
++  Timer m_stateTimer;
++};
+diff --git a/src/shell/tray/tray_menu.cpp b/src/shell/tray/tray_menu.cpp
+index 9d9a5f3..953507b 100644
+--- a/src/shell/tray/tray_menu.cpp
++++ b/src/shell/tray/tray_menu.cpp
+@@ -665,7 +665,42 @@ bool TrayMenu::ownsSurface(wl_surface* surface) const {
+ // Follows ui_scale like panels, not the bar's widget scale.
+ float TrayMenu::contentScale() const noexcept { return shell::panel_surface::contentScale(m_config); }
+ 
+-float TrayMenu::menuWidth() const noexcept { return kMenuWidth * contentScale(); }
++// Grows past the base width to fit long labels, like the dock menu.
++float TrayMenu::menuWidth(const std::vector<TrayMenuEntry>& menuEntries, wl_output* output) const {
++  const float scale = contentScale();
++  if (m_renderContext == nullptr) {
++    return kMenuWidth * scale;
++  }
++  std::vector<ContextMenuControlEntry> entries;
++  entries.reserve(menuEntries.size());
++  for (const auto& entry : menuEntries) {
++    entries.push_back(
++        ContextMenuControlEntry{
++            .id = entry.id,
++            .label = entry.label.empty() ? iconNameToLabel(entry.iconName) : entry.label,
++            .enabled = entry.enabled,
++            .separator = entry.separator,
++            .hasSubmenu = entry.hasSubmenu,
++            .checkmark = entry.checkmark,
++            .radio = entry.radio,
++            .toggleState = entry.toggleState,
++        }
++    );
++  }
++  // Glyph advances round differently per scale, and a popup may first be drawn at scale 1 before the
++  // compositor sends the fractional one: take the widest result so labels fit either way.
++  const bool toggles = hasToggleEntries(entries);
++  ScaledRenderer baseRenderer(*m_renderContext, 1.0F);
++  float width = ContextMenuControl::preferredWidth(baseRenderer, entries, scale, toggles);
++  if (const auto* wlOutput = m_wayland != nullptr ? m_wayland->findOutputByWl(output) : nullptr; wlOutput != nullptr) {
++    ScaledRenderer outputRenderer(*m_renderContext, wlOutput->configuredScale());
++    width = std::max(width, ContextMenuControl::preferredWidth(outputRenderer, entries, scale, toggles));
++  }
++  if (entries.size() > kTrayMenuVisibleItems) {
++    width += (Style::scrollbarWidth + Style::scrollbarGap) * scale;
++  }
++  return std::clamp(std::ceil(width), kMenuWidth * scale, Style::menuAutoMaxWidth * scale);
++}
+ 
+ void TrayMenu::ensureSurface() {
+   if (m_instance != nullptr) {
+@@ -710,7 +745,8 @@ void TrayMenu::ensureSurface() {
+   inst->surface->setDismissedCallback([this] { close(); });
+ 
+   const auto chrome = popup_chrome::computeGeometry(
+-      menuWidth(), static_cast<float>(surfaceHeightPx()), popupShadowConfig(m_config), Style::popupShadowsEnabled()
++      menuWidth(m_entries, output), static_cast<float>(surfaceHeightPx()), popupShadowConfig(m_config),
++      Style::popupShadowsEnabled()
+   );
+   PopupPlacement placement{};
+   if (const auto bar = resolveTrayBarConfig(m_config, m_wayland, output); bar.has_value()) {
+@@ -814,7 +850,8 @@ void TrayMenu::resizeMainSurfaceToEntries() {
+   }
+ 
+   const auto chrome = popup_chrome::computeGeometry(
+-      menuWidth(), static_cast<float>(surfaceHeightPx()), popupShadowConfig(m_config), Style::popupShadowsEnabled()
++      menuWidth(m_entries, m_instance->output), static_cast<float>(surfaceHeightPx()), popupShadowConfig(m_config),
++      Style::popupShadowsEnabled()
+   );
+   const auto desiredWidth = chrome.surfaceWidth;
+   const auto desiredHeight = chrome.surfaceHeight;
+@@ -1135,8 +1172,8 @@ void TrayMenu::openSubmenuAtLevel(std::size_t levelIndex, std::int32_t parentEnt
+   const auto subGap = std::max(1, static_cast<std::int32_t>(std::lround(4.0F * scale)));
+ 
+   const auto chrome = popup_chrome::computeGeometry(
+-      menuWidth(), static_cast<float>(submenuHeightPx(level.entries)), popupShadowConfig(m_config),
+-      Style::popupShadowsEnabled()
++      menuWidth(level.entries, parentMenu->output), static_cast<float>(submenuHeightPx(level.entries)),
++      popupShadowConfig(m_config), Style::popupShadowsEnabled()
+   );
+ 
+   const auto* wlOutput = m_wayland->findOutputByWl(parentMenu->output);
+diff --git a/src/shell/tray/tray_menu.h b/src/shell/tray/tray_menu.h
+index d147268..15c40b9 100644
+--- a/src/shell/tray/tray_menu.h
++++ b/src/shell/tray/tray_menu.h
+@@ -64,7 +64,7 @@ private:
+   uint32_t submenuHeightPx(const std::vector<TrayMenuEntry>& submenuEntries) const;
+   bool ownsSurface(wl_surface* surface) const;
+   float contentScale() const noexcept;
+-  float menuWidth() const noexcept;
++  float menuWidth(const std::vector<TrayMenuEntry>& menuEntries, wl_output* output) const;
+   void ensureSurface();
+   void resizeMainSurfaceToEntries();
+   void destroySurface();

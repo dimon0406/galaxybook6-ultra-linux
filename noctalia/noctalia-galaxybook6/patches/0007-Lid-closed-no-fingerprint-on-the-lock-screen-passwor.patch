@@ -1,0 +1,325 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:08:31 +0300
+Subject: [PATCH] Lid closed = no fingerprint on the lock screen, password only
+ (re-arms when the lid opens)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/auth/fingerprint_authenticator.cpp        | 60 ++++++++++++++--
+ src/auth/fingerprint_authenticator.h          |  8 ++-
+ ...erprint_authenticator_integration_test.cpp | 72 +++++++++++++++++--
+ 3 files changed, 128 insertions(+), 12 deletions(-)
+
+diff --git a/src/auth/fingerprint_authenticator.cpp b/src/auth/fingerprint_authenticator.cpp
+index 723cced..f88d8d6 100644
+--- a/src/auth/fingerprint_authenticator.cpp
++++ b/src/auth/fingerprint_authenticator.cpp
+@@ -5,6 +5,8 @@
+ #include "i18n/i18n.h"
+ 
+ #include <chrono>
++#include <filesystem>
++#include <fstream>
+ #include <map>
+ #include <optional>
+ #include <sdbus-c++/Error.h>
+@@ -30,6 +32,7 @@ namespace {
+   constexpr auto kActivityRetryInterval = std::chrono::seconds(30);
+   constexpr int kMaxRetries = 3;
+   constexpr auto kRetryDelay = std::chrono::milliseconds(250);
++  constexpr auto kLidPollInterval = std::chrono::milliseconds(1000);
+ 
+   enum class MatchResult {
+     Invalid,
+@@ -65,7 +68,8 @@ namespace {
+   }
+ } // namespace
+ 
+-FingerprintAuthenticator::FingerprintAuthenticator(SystemBus& bus) : m_bus(bus) {
++FingerprintAuthenticator::FingerprintAuthenticator(SystemBus& bus, std::string lidRoot)
++    : m_bus(bus), m_lidRoot(std::move(lidRoot)) {
+   try {
+     m_loginManager = sdbus::createProxy(m_bus.connection(), kLoginBusName, kLoginPath);
+     // on sleep, leave the device to fprintd; on resume, re-arm if still active
+@@ -98,7 +102,7 @@ auto FingerprintAuthenticator::parseVerifyResult(const std::string& result) {
+ }
+ 
+ void FingerprintAuthenticator::retryOnActivity() {
+-  if (!m_active || m_sleeping || !m_abort || !m_disconnected) {
++  if (!m_active || m_sleeping || !m_lidOpen || !m_abort || !m_disconnected) {
+     return;
+   }
+   const auto now = std::chrono::steady_clock::now();
+@@ -125,9 +129,56 @@ void FingerprintAuthenticator::start() {
+ 
+   m_active = true;
+   m_nextActivityRetry = {};
++  m_lidOpen = readLidOpen();
++  m_lidTimer.startRepeating(kLidPollInterval, [this] { pollLid(); });
++  if (!m_lidOpen) {
++    kLog.info("lid closed: password only");
++    return;
++  }
+   armVerification();
+ }
+ 
++// galaxybook6: the reader sits under the lid. Anything but a clear "open" means password only.
++bool FingerprintAuthenticator::readLidOpen() const {
++  bool open = false;
++  std::error_code ec;
++  for (std::filesystem::directory_iterator it(m_lidRoot, ec), end; !ec && it != end; it.increment(ec)) {
++    std::ifstream file(it->path() / "state");
++    std::string key;
++    std::string state;
++    if (!(file >> key >> state) || state != "open") {
++      return false;
++    }
++    open = true;
++  }
++  return open && !ec;
++}
++
++void FingerprintAuthenticator::pollLid() {
++  if (!m_active) {
++    return;
++  }
++  const bool open = readLidOpen();
++  if (open == m_lidOpen) {
++    return;
++  }
++  m_lidOpen = open;
++  if (m_sleeping) {
++    return; // resume re-arms if the lid is open
++  }
++  if (open) {
++    kLog.info("lid opened: fingerprint available");
++    armVerification();
++    return;
++  }
++  kLog.info("lid closed: password only");
++  m_retryTimer.stop();
++  m_verifying = false;
++  m_claiming = false;
++  releaseDevice();
++  emitStatus({}, false);
++}
++
+ void FingerprintAuthenticator::armVerification() {
+   m_disconnected = false;
+   m_abort = false;
+@@ -140,6 +191,7 @@ void FingerprintAuthenticator::armVerification() {
+ }
+ 
+ void FingerprintAuthenticator::stop() {
++  m_lidTimer.stop();
+   m_retryTimer.stop();
+   m_active = false;
+   m_verifying = false;
+@@ -224,7 +276,7 @@ void FingerprintAuthenticator::claimDevice() {
+ }
+ 
+ void FingerprintAuthenticator::startVerify(bool isRetry) {
+-  if (!m_active || m_sleeping || m_abort) {
++  if (!m_active || m_sleeping || !m_lidOpen || m_abort) {
+     return;
+   }
+   m_verifying = true;
+@@ -304,7 +356,7 @@ void FingerprintAuthenticator::handleVerifyStatus(const std::string& result, boo
+   if (!m_active) {
+     return;
+   }
+-  if (m_sleeping) {
++  if (m_sleeping || !m_lidOpen) {
+     stopVerify();
+     return;
+   }
+diff --git a/src/auth/fingerprint_authenticator.h b/src/auth/fingerprint_authenticator.h
+index e8d632f..2eab0c2 100644
+--- a/src/auth/fingerprint_authenticator.h
++++ b/src/auth/fingerprint_authenticator.h
+@@ -18,7 +18,8 @@ public:
+   using AuthenticatedCallback = std::function<void()>;
+   using StatusCallback = std::function<void(const std::string& message, bool isError)>;
+ 
+-  explicit FingerprintAuthenticator(SystemBus& bus);
++  // lidRoot: ACPI lid directory; the reader is used only while a lid there reports "open".
++  explicit FingerprintAuthenticator(SystemBus& bus, std::string lidRoot = "/proc/acpi/button/lid");
+   ~FingerprintAuthenticator();
+ 
+   FingerprintAuthenticator(const FingerprintAuthenticator&) = delete;
+@@ -41,6 +42,8 @@ private:
+   void handleVerifyStatus(const std::string& result, bool done);
+   auto parseVerifyResult(const std::string& result);
+   void armVerification();
++  [[nodiscard]] bool readLidOpen() const;
++  void pollLid();
+   void emitStatus(const std::string& message, bool isError);
+ 
+   SystemBus& m_bus;
+@@ -54,6 +57,9 @@ private:
+   StatusCallback m_onStatus;
+ 
+   Timer m_retryTimer;
++  Timer m_lidTimer;
++  std::string m_lidRoot;
++  bool m_lidOpen = false;
+ 
+   bool m_active = false;
+   bool m_verifying = false;
+diff --git a/tests/fingerprint_authenticator_integration_test.cpp b/tests/fingerprint_authenticator_integration_test.cpp
+index 9e6d8bd..19c3b3f 100644
+--- a/tests/fingerprint_authenticator_integration_test.cpp
++++ b/tests/fingerprint_authenticator_integration_test.cpp
+@@ -6,6 +6,9 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <filesystem>
++#include <fstream>
++#include <cstdlib>
+ #include <functional>
+ #include <memory>
+ #include <mutex>
+@@ -147,6 +150,18 @@ namespace {
+     std::vector<Call> m_log;
+   };
+ 
++  std::string lidRoot() {
++    static const std::string root = [] {
++      std::string dir = (std::filesystem::temp_directory_path() / "noctalia-lid-XXXXXX").string();
++      TEST_CHECK(mkdtemp(dir.data()) != nullptr);
++      std::filesystem::create_directory(dir + "/LID0");
++      return dir;
++    }();
++    return root;
++  }
++
++  void setLid(const std::string& state) { std::ofstream(lidRoot() + "/LID0/state") << "state:      " << state << '\n'; }
++
+   void pump(SystemBus& bus) {
+     bus.processPendingEvents();
+     TimerManager::instance().tick();
+@@ -181,7 +196,7 @@ namespace {
+   void disconnectedVerifyReleasesClaimOnStop() {
+     FakeFprintd fake;
+     SystemBus bus;
+-    FingerprintAuthenticator auth(bus);
++    FingerprintAuthenticator auth(bus, lidRoot());
+     const std::string self = bus.connection().getUniqueName();
+ 
+     armAndWaitForVerify(auth, bus, fake, self);
+@@ -209,7 +224,7 @@ namespace {
+   void matchedVerifyReleasesClaimOnStop() {
+     FakeFprintd fake;
+     SystemBus bus;
+-    FingerprintAuthenticator auth(bus);
++    FingerprintAuthenticator auth(bus, lidRoot());
+     const std::string self = bus.connection().getUniqueName();
+     int authenticated = 0;
+     auth.setAuthenticatedCallback([&authenticated] { ++authenticated; });
+@@ -227,7 +242,7 @@ namespace {
+   void activityRetriesDisconnectOnce() {
+     FakeFprintd fake;
+     SystemBus bus;
+-    FingerprintAuthenticator auth(bus);
++    FingerprintAuthenticator auth(bus, lidRoot());
+     const std::string self = bus.connection().getUniqueName();
+     armAndWaitForVerify(auth, bus, fake, self);
+ 
+@@ -253,7 +268,7 @@ namespace {
+   void activityPreservesMatchRetryLimit() {
+     FakeFprintd fake;
+     SystemBus bus;
+-    FingerprintAuthenticator auth(bus);
++    FingerprintAuthenticator auth(bus, lidRoot());
+     const std::string self = bus.connection().getUniqueName();
+     bool exhausted = false;
+     auth.setStatusCallback([&](const std::string& message, bool) {
+@@ -287,7 +302,7 @@ namespace {
+     TEST_CHECK(fake.owner() == foreignName);
+ 
+     SystemBus bus;
+-    FingerprintAuthenticator auth(bus);
++    FingerprintAuthenticator auth(bus, lidRoot());
+     const std::string self = bus.connection().getUniqueName();
+ 
+     auth.start();
+@@ -306,7 +321,7 @@ namespace {
+   void stopAfterDeviceRemovalIsBounded() {
+     FakeFprintd fake;
+     SystemBus bus;
+-    FingerprintAuthenticator auth(bus);
++    FingerprintAuthenticator auth(bus, lidRoot());
+     const std::string self = bus.connection().getUniqueName();
+ 
+     armAndWaitForVerify(auth, bus, fake, self);
+@@ -323,7 +338,7 @@ namespace {
+   void stopAfterServiceExitIsBounded() {
+     FakeFprintd fake;
+     SystemBus bus;
+-    FingerprintAuthenticator auth(bus);
++    FingerprintAuthenticator auth(bus, lidRoot());
+     const std::string self = bus.connection().getUniqueName();
+ 
+     armAndWaitForVerify(auth, bus, fake, self);
+@@ -336,9 +351,51 @@ namespace {
+     TEST_CHECK(std::chrono::steady_clock::now() - begin < std::chrono::seconds(2));
+   }
+ 
++  void closedLidKeepsReaderOff() {
++    setLid("closed");
++    FakeFprintd fake;
++    SystemBus bus;
++    FingerprintAuthenticator auth(bus, lidRoot());
++    const std::string self = bus.connection().getUniqueName();
++    int authenticated = 0;
++    auth.setAuthenticatedCallback([&authenticated] { ++authenticated; });
++
++    auth.start();
++    settle(bus);
++    auth.retryOnActivity();
++    settle(bus);
++    TEST_CHECK(fake.calls("Claim", self) == 0);
++
++    setLid("open");
++    drainUntil(bus, [&] { return fake.accepted("VerifyStart", self) == 1; });
++
++    setLid("closed");
++    drainUntil(bus, [&] { return fake.accepted("Release", self) == 1; });
++    TEST_CHECK(fake.owner().empty());
++    fake.emitVerifyStatus("verify-match", true); // a late match must not unlock
++    settle(bus);
++    TEST_CHECK(authenticated == 0);
++    TEST_CHECK(fake.calls("Claim", self) == 1);
++
++    setLid("open");
++    drainUntil(bus, [&] { return fake.accepted("VerifyStart", self) == 2; });
++    fake.emitVerifyStatus("verify-match", true);
++    drainUntil(bus, [&] { return authenticated == 1; });
++    auth.stop();
++
++    std::filesystem::remove(lidRoot() + "/LID0/state"); // unreadable: password only
++    auth.start();
++    settle(bus);
++    TEST_CHECK(fake.calls("Claim", self) == 2);
++    auth.stop();
++    setLid("open");
++  }
++
+ } // namespace
+ 
+ int main() {
++  setLid("open");
++  closedLidKeepsReaderOff();
+   disconnectedVerifyReleasesClaimOnStop();
+   matchedVerifyReleasesClaimOnStop();
+   activityRetriesDisconnectOnce();
+@@ -346,5 +403,6 @@ int main() {
+   foreignClaimIsLeftAlone();
+   stopAfterDeviceRemovalIsBounded();
+   stopAfterServiceExitIsBounded();
++  std::filesystem::remove_all(lidRoot());
+   return 0;
+ }

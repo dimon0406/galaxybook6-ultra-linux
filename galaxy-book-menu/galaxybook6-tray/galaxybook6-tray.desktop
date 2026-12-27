@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Galaxy Book
+Comment=Laptop settings in the system tray
+Comment[ru]=Настройки ноутбука в системном трее
+Exec=/usr/bin/galaxybook6-tray
+Icon=galaxybook6-tray
+Categories=Settings;HardwareSettings;
+X-KDE-autostart-phase=2
+X-GNOME-Autostart-enabled=true

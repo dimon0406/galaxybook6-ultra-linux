@@ -1,0 +1,122 @@
+--- a/crates/middle-scroll-linux/src/daemon.rs
++++ b/crates/middle-scroll-linux/src/daemon.rs
+@@ -710,6 +710,7 @@
+     hooks: Hooks,
+     output: Output,
+     gb6: Gb6,
++    still: Still,
+     slots: Vec<Slot>,
+ 
+     /// Index in `cfg.profiles` of the profile the engine runs with.
+@@ -760,6 +761,7 @@
+             hooks: Hooks::new(cfg.hooks.clone()),
+             output,
+             gb6: Gb6::from_env(),
++            still: Still::new(Instant::now()),
+             slots,
+             active_profile: None,
+             tuned_keys: Vec::new(),
+@@ -942,6 +944,13 @@
+ 
+     fn handle_event(&mut self, event: InputEvent) {
+         match self.router.classify(&event) {
++            Routed::Core(CoreInputEvent::Motion { dx, dy })
++                if self.engine.state() == EngineState::Idle =>
++            {
++                if let Some((dx, dy)) = self.still.motion(dx, dy, Instant::now()) {
++                    self.handle_core(CoreInputEvent::Motion { dx, dy });
++                }
++            }
+             Routed::Core(core) => self.handle_core(core),
+             Routed::Raw(raw) => self.handle_raw(raw),
+             Routed::Sync => self.output.flush(),
+@@ -1967,3 +1976,89 @@
+         }
+     }
+ }
++
++/// galaxybook6-autoscroll addition (patch gb6-jitter.patch): sensor jitter of a mouse nobody touches must not
++/// reset the idle timers. Once the mouse has stayed within 2 counts for 3 seconds it is "still": motion is held back
++/// until it adds up to 3 counts within half a second, then everything held is sent at once, so no real movement is
++/// lost. Buttons and the wheel are never held.
++#[derive(Debug)]
++struct Still {
++    pos: (i32, i32),
++    moved_at: Instant,
++    held: (i32, i32),
++    held_since: Instant,
++}
++
++impl Still {
++    const COUNTS: i32 = 3;
++    const AFTER: Duration = Duration::from_secs(3);
++    const WINDOW: Duration = Duration::from_millis(500);
++
++    const fn new(now: Instant) -> Self {
++        Self { pos: (0, 0), moved_at: now, held: (0, 0), held_since: now }
++    }
++
++    fn far(p: (i32, i32)) -> bool {
++        p.0.abs().max(p.1.abs()) >= Self::COUNTS
++    }
++
++    fn motion(&mut self, dx: i32, dy: i32, now: Instant) -> Option<(i32, i32)> {
++        if now.saturating_duration_since(self.moved_at) < Self::AFTER {
++            self.pos = (self.pos.0.saturating_add(dx), self.pos.1.saturating_add(dy));
++            if Self::far(self.pos) {
++                self.pos = (0, 0);
++                self.moved_at = now;
++            }
++            self.held = (0, 0);
++            return Some((dx, dy));
++        }
++        if self.held == (0, 0) || now.saturating_duration_since(self.held_since) > Self::WINDOW {
++            self.held = (0, 0);
++            self.held_since = now;
++        }
++        self.held = (self.held.0.saturating_add(dx), self.held.1.saturating_add(dy));
++        if !Self::far(self.held) {
++            return None;
++        }
++        self.pos = (0, 0);
++        self.moved_at = now;
++        Some(std::mem::take(&mut self.held))
++    }
++}
++
++#[cfg(test)]
++mod still_tests {
++    use super::{Duration, Instant, Still};
++
++    fn ms(t: Instant, n: u64) -> Instant {
++        t + Duration::from_millis(n)
++    }
++
++    #[test]
++    fn jitter_goes_quiet_and_stays_quiet() {
++        let t = Instant::now();
++        let mut s = Still::new(t);
++        assert_eq!(s.motion(40, 0, t), Some((40, 0)));
++        let passed: Vec<u64> = (1..6000u64)
++            .map(|i| i * 100)
++            .filter(|&n| s.motion(if n / 100 % 2 == 0 { 1 } else { -1 }, 0, ms(t, n)).is_some())
++            .collect();
++        assert!(passed.iter().all(|&n| n < 3000), "{:?}", passed.last());
++    }
++
++    #[test]
++    fn real_motion_after_rest_loses_nothing() {
++        let t = Instant::now();
++        let mut s = Still::new(t);
++        let sum: i32 = (0..50u64).filter_map(|i| s.motion(1, 0, ms(t, 10_000 + i * 8))).map(|m| m.0).sum();
++        assert_eq!(sum, 50);
++        assert_eq!(s.motion(0, -9, ms(t, 60_000)), Some((0, -9)));
++    }
++
++    #[test]
++    fn slow_single_counts_do_not_wake() {
++        let t = Instant::now();
++        let mut s = Still::new(t);
++        assert!((0..100u64).all(|i| s.motion(1, 0, ms(t, 10_000 + i * 700)).is_none()));
++    }
++}

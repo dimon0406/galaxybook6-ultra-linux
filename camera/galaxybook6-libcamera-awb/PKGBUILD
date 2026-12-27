@@ -1,0 +1,60 @@
+# Only the libcamera software-ISP IPA module, rebuilt with a white balance that
+# stays on the Samsung factory white points. libcamera itself is not replaced.
+# Needs sc200pc.yaml, which ../calibration/make-calibration.py writes from your own Samsung file.
+pkgname=galaxybook6-libcamera-awb
+_lcver=0.7.2
+_commit=191e202178f02430b5942397c70d215cdd2056fa   # libcamera v0.7.2
+pkgver=${_lcver}.1
+pkgrel=3
+pkgdesc='Galaxy Book6: libcamera soft-ISP IPA with white balance on Samsung white points (separate module path, auto fallback)'
+arch=('x86_64')
+url='https://libcamera.org'
+license=('LGPL-2.1-or-later')
+depends=("libcamera>=${_lcver}" "libcamera-ipa>=${_lcver}" 'gcc-libs' 'glibc' 'binutils')
+makedepends=('git' 'meson' 'ninja' 'python-jinja' 'python-ply' 'python-yaml' 'libyaml' 'openssl')
+install=galaxybook6-libcamera-awb.install
+source=("libcamera::git+https://git.libcamera.org/libcamera/libcamera.git#commit=${_commit}"
+        '0001-soft-awb-locus.patch'
+        'sc200pc.yaml'
+        'galaxybook6-libcamera-awb-check'
+        '73-galaxybook6-libcamera-awb.hook'
+        '50-galaxybook6-libcamera-awb.conf'
+        '50-galaxybook6-libcamera-awb-wireplumber.conf')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+
+prepare() {
+  cd libcamera
+  patch -Np1 < ../0001-soft-awb-locus.patch
+  printf '%s\n' "${_lcver}" > .tarball-version
+}
+
+build() {
+  arch-meson libcamera build \
+    -D pipelines=simple -D ipas=simple -D cam=disabled -D qcam=disabled \
+    -D gstreamer=disabled -D v4l2=disabled -D pycamera=disabled \
+    -D documentation=disabled -D test=false -D lc-compliance=disabled \
+    -D tracing=disabled -D udev=disabled
+  ninja -C build src/ipa/simple/ipa_soft_simple.so
+}
+
+check() {
+  # every symbol the module needs must exist in the installed libcamera
+  nm -D --undefined-only build/src/ipa/simple/ipa_soft_simple.so | awk '{print $2}' \
+    | grep -vE '^(__gmon_start__|_ITM_.*|.*@.*)$' | sort -u > undef.txt
+  nm -D --defined-only /usr/lib/libcamera.so.0.7 /usr/lib/libcamera-base.so.0.7 \
+    | awk '{print $3}' | sort -u > def.txt
+  ! grep -vxFf def.txt undef.txt
+}
+
+package() {
+  local d=/usr/lib/galaxybook6-libcamera-awb
+  install -Dm755 build/src/ipa/simple/ipa_soft_simple.so "$pkgdir$d/ipa/ipa_soft_simple.so"
+  printf '%s\n' "${_lcver}" > "$pkgdir$d/built-for"
+  install -Dm755 galaxybook6-libcamera-awb-check "$pkgdir$d/galaxybook6-libcamera-awb-check"
+  install -Dm644 sc200pc.yaml "$pkgdir/usr/share/galaxybook6-libcamera-awb/ipa/simple/sc200pc.yaml"
+  install -Dm644 73-galaxybook6-libcamera-awb.hook "$pkgdir/usr/share/libalpm/hooks/73-galaxybook6-libcamera-awb.hook"
+  install -Dm644 50-galaxybook6-libcamera-awb.conf "$pkgdir/usr/lib/environment.d/51-galaxybook6-libcamera-awb.conf"
+  install -Dm644 50-galaxybook6-libcamera-awb-wireplumber.conf \
+    "$pkgdir/usr/lib/systemd/user/wireplumber.service.d/51-galaxybook6-libcamera-awb.conf"
+  install -dm755 "$pkgdir/var/lib/galaxybook6-libcamera-awb"
+}

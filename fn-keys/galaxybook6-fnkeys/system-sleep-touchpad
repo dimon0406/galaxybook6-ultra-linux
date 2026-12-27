@@ -1,0 +1,4 @@
+#!/bin/sh
+# galaxybook6-fnkeys: if the touchpad was off (Fn+F5), switch its surface off again after sleep, see touchpad-switch. If it was on, nothing.
+[ "${1:-}" = post ] && [ -e /run/galaxybook6-touchpad-off ] || exit 0
+exec /usr/lib/galaxybook6-fnkeys/touchpad-switch reapply

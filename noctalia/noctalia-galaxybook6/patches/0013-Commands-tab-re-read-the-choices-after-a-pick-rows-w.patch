@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 21:35:29 +0300
+Subject: [PATCH] Commands tab: re-read the choices after a pick, rows without
+ options are hidden
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/shell/control_center/tabs/commands_tab.cpp | 16 ++++++++++++++++
+ src/shell/control_center/tabs/commands_tab.h   |  1 +
+ 2 files changed, 17 insertions(+)
+
+diff --git a/src/shell/control_center/tabs/commands_tab.cpp b/src/shell/control_center/tabs/commands_tab.cpp
+index b032c86..a1f85e5 100644
+--- a/src/shell/control_center/tabs/commands_tab.cpp
++++ b/src/shell/control_center/tabs/commands_tab.cpp
+@@ -245,6 +245,7 @@ namespace {
+       "#   term - run in a terminal, the window waits for Enter at the end;\n"
+       "#   ask  - open a terminal, show the command and run it only after Enter;\n"
+       "#   pick - a choice: the command alone prints value|name|description|* (* if chosen), with a value it sets it.\n"
++      "#          If the command prints nothing, the row is hidden.\n"
+       "# State check: a command, exit code 0 means on, anything else means off.\n"
+       "# Run root commands in term or ask mode with sudo: the terminal asks for the password.\n"
+       "# Example of your own line:\n"
+@@ -260,6 +261,7 @@ namespace {
+       "#   term — выполнить в терминале, окно ждёт Enter в конце;\n"
+       "#   ask  — открыть терминал, показать команду и выполнить только после Enter;\n"
+       "#   pick — выбор: сама команда печатает значение|название|описание|* (* у выбранного), со значением — ставит его.\n"
++      "#          Если команда ничего не напечатала, строка скрыта.\n"
+       "# Проверка состояния: команда, код 0 — «вкл», иначе «выкл».\n"
+       "# Команды с root запускайте в режиме term или ask через sudo — пароль спросит терминал.\n"
+       "# Пример своей строки:\n"
+@@ -546,6 +548,20 @@ void CommandsTab::choose(std::size_t action, std::size_t option) {
+   kLog.info("choice «{}» = {} {}", a.title, a.options[option].value, ok ? "started" : "failed to start");
+   m_dirty = true;
+   PanelManager::instance().requestLayout();
++  // A choice may change other rows: read them all again. A row whose command
++  // printed nothing is not shown.
++  m_optionsTimer.start(std::chrono::milliseconds(350), [this] {
++    if (m_list == nullptr) {
++      return;
++    }
++    for (auto& other : m_actions) {
++      if (other.mode == "pick") {
++        loadOptions(other);
++      }
++    }
++    m_dirty = true;
++    PanelManager::instance().requestLayout();
++  });
+ }
+ 
+ void CommandsTab::runAction(const Action& action) {
+diff --git a/src/shell/control_center/tabs/commands_tab.h b/src/shell/control_center/tabs/commands_tab.h
+index c79d01b..5d0bd13 100644
+--- a/src/shell/control_center/tabs/commands_tab.h
++++ b/src/shell/control_center/tabs/commands_tab.h
+@@ -75,4 +75,5 @@ private:
+   bool m_dirty = true;
+   float m_width = 0.0F;
+   Timer m_stateTimer;
++  Timer m_optionsTimer;
+ };

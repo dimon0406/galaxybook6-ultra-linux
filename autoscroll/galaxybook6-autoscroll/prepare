@@ -1,0 +1,5 @@
+#!/bin/sh
+# User settings: ~/.config/galaxybook6-autoscroll/settings.toml (made once, the package never changes it later).
+C=${XDG_CONFIG_HOME:-$HOME/.config}/galaxybook6-autoscroll
+mkdir -p "$C"
+[ -f "$C/settings.toml" ] || cp /usr/share/galaxybook6-autoscroll/settings.toml "$C/settings.toml"

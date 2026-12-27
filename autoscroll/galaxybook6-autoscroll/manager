@@ -1,0 +1,421 @@
+#!/usr/bin/python3 -I
+"""galaxybook6-autoscroll: looks after Wayland-Wheeltani (service galaxybook6-autoscroll-engine).
+
+Everything is event driven, nothing is polled:
+ * Mice: udev (GUdev). Any external mouse (USB or Bluetooth, node ID_INPUT_MOUSE) is added to the Wheeltani device
+   list as soon as it is connected and removed when it goes. Left alone: the touchpad and its "Mouse" node (i2c),
+   keyboards and keyboard+mouse nodes (ID_INPUT_KEYBOARD), tablets, joysticks, virtual devices.
+   Without a mouse Wheeltani is stopped.
+ * Settings: ~/.config/galaxybook6-autoscroll/settings.toml (inotify). The device list is added automatically in
+   $XDG_RUNTIME_DIR/galaxybook6-autoscroll/config.toml.
+ * Games and full screen, by window focus: Plasma (KWin script galaxybook6-gamewatch, D-Bus Focus(pid, fullscreen))
+   and Hyprland (socket2: activewindowv2, fullscreen). gb6_games.py decides what a game is; a full-screen window counts
+   whatever it is. Meanwhile the engine is STOPPED: the mouse is not grabbed and goes straight to the game
+   (`wlw --pause` kept the grab, events still went through the virtual mouse).
+ * Click guard: the engine reports every click it sent (no coordinates), Hyprland every click it received (needs the bind
+   from hyprland/files/input.lua). Two in a row are lost: input-reset auto releases the buttons and restarts the engine.
+   A workspace overview that ignores 4 clicks in a row is closed (input-reset layer).
+"""
+import glob, json, os, re, socket, subprocess, sys, threading, time, tomllib
+import gi
+gi.require_version('GUdev', '1.0')
+from gi.repository import Gio, GLib, GUdev
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gb6_games as games
+
+BUS = 'org.galaxybook6.AutoscrollGames'
+XML = (f'<node><interface name="{BUS}"><method name="Active"><arg type="i" direction="in"/></method>'
+       '<method name="Focus"><arg type="i" direction="in"/><arg type="b" direction="in"/></method></interface></node>')
+ENGINE = 'galaxybook6-autoscroll-engine.service'
+RUN = os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
+CONF_DIR = os.path.join(os.environ.get('XDG_CONFIG_HOME', os.path.expanduser('~/.config')), 'galaxybook6-autoscroll')
+SETTINGS = os.path.join(CONF_DIR, 'settings.toml')
+OUT = os.path.join(RUN, 'galaxybook6-autoscroll', 'config.toml')
+STATE = os.path.join(RUN, 'galaxybook6-autoscroll', 'state.json')     # for other programs that want to know the state
+CLICKS = os.path.join(RUN, 'galaxybook6-autoscroll', 'clicks.sock')   # "K" from the engine: a click was sent
+VIRTUAL_NAMES = {'Wayland-Wheeltani virtual mouse'}
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+# ---------- games ----------
+
+def is_game(c):
+    g = games.classify(c)
+    return g and f"{g['name']} ({c.get('pid')}): {g['why']}"
+
+
+# engine: there are mice and the engine is wanted; paused: it is stopped for a game or full screen
+state = {'paused': None, 'win': {}, 'fs': False, 'engine': False}
+lock = threading.Lock()
+
+
+def publish(why=''):
+    """What autoscroll is doing now, for other programs."""
+    try:
+        os.makedirs(os.path.dirname(STATE), mode=0o700, exist_ok=True)
+        with open(STATE + '.tmp', 'w') as f:
+            json.dump({'on': bool(state['engine'] and not state['paused']), 'mouse': state['engine'], 'why': why,
+                       'pid': int(state['win'].get('pid') or 0)}, f)
+        os.replace(STATE + '.tmp', STATE)
+    except OSError as e:
+        log('state.json:', e)
+
+
+def apply_focus(win, fs=None, force=False):
+    """win is a Hyprland client; Plasma sends only {'pid': ...}."""
+    state['win'] = win
+    if fs is not None:
+        state['fs'] = bool(fs)
+    if not state['engine']:
+        return
+    why = is_game(win) if int(win.get('pid') or 0) > 0 else None
+    if why is None and state['fs']:
+        why = 'full-screen window'
+    with lock:
+        want = why is not None
+        if want == state['paused'] and not force:
+            return
+        state['paused'] = want
+        if want:
+            systemd('StopUnit', ENGINE)
+            log('mouse goes straight to the program (engine stopped):', why)
+        else:
+            systemd('StartUnit', ENGINE)
+            log('autoscroll is on')
+        publish(why or '')
+
+
+def on_call(conn, sender, path, iface, method, params, inv):
+    inv.return_value(None)
+    a = params.unpack()
+    args = ({'pid': a[0]}, a[1]) if method == 'Focus' else ({'pid': a[0]},)
+    threading.Thread(target=apply_focus, args=args, daemon=True).start()
+
+
+hypr_seen, hypr_ok, hypr_lost = set(), set(), threading.Event()
+watch = {'dir': '', 'win': {}, 'wake': threading.Event()}
+
+
+def ask(d, cmd):
+    try:
+        with socket.socket(socket.AF_UNIX) as q:
+            q.settimeout(2)
+            q.connect(d + '/.socket.sock')
+            q.sendall(cmd.encode())
+            out = b''
+            while (c := q.recv(65536)):
+                out += c
+        return json.loads(out or b'null')
+    except (OSError, ValueError):
+        return None
+
+
+def capture_loop():
+    """Pointer capture. Probes run only while the active window is unknown: ordinary programs have
+    a desktop file, for known games the mouse is free already. The rest of the time the thread sleeps."""
+    while True:
+        watch['wake'].wait()
+        watch['wake'].clear()
+        win = watch['win']
+        if not win.get('pid') or not state['engine'] or state['paused']:
+            continue
+        e = games.desktop(win.get('class') or '')
+        if e and e['known'] or games.is_launcher(win.get('class') or '', win['pid']):
+            continue
+        pw = games.PointerWatch(lambda c: ask(watch['dir'], c), pointer_nodes)
+        while not watch['wake'].wait(1.5):
+            if pw.check(ask(watch['dir'], 'j/monitors') or []):
+                games.remember_capture(win['pid'])
+                log('captured the pointer:', win.get('class'), win['pid'])
+            now = ask(watch['dir'], 'j/activewindow') or {}      # a program may report the type "game" after its window has opened
+            if now.get('pid') == win['pid'] and games.classify(now):
+                apply_focus(now)
+                break
+
+
+def hypr_focus(d):
+    aw = ask(d, 'j/activewindow') or {}
+    # Real full screen is the one the program knows about (F11, video, a game): fullscreenClient. With Super+F
+    # (fullscreenstate 2 0) the window fills the screen but the program does not know: autoscroll stays unless it is a game.
+    watch['dir'], watch['win'] = d, aw
+    apply_focus(aw, bool(int(aw.get('fullscreenClient') or 0) & 2))
+    watch['wake'].set()
+
+
+clicks = {'got': 0}
+
+
+def reset(why):
+    log('click guard:', why)
+    systemd('StartUnit', f'galaxybook6-input-reset@{why}.service')
+
+
+def overview_state(d):
+    """With the overview open: a fingerprint of what a click in it could change; otherwise None."""
+    names = [s['namespace'] for m in (ask(d, 'j/layers') or {}).values() for l in m['levels'].values() for s in l]
+    if 'noctalia-overview' not in names:
+        return None
+    return (sorted(names), (ask(d, 'j/activeworkspace') or {}).get('id'),
+            sorted((c['address'], c['workspace']['id']) for c in ask(d, 'j/clients') or []))
+
+
+def click_loop():
+    os.makedirs(os.path.dirname(CLICKS), mode=0o700, exist_ok=True)
+    try:
+        os.unlink(CLICKS)
+    except FileNotFoundError:
+        pass
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    s.bind(CLICKS)
+    seen = lost = same = 0
+    shape = None
+    while True:
+        s.recv(16)
+        d = watch['dir']
+        for _ in range(8):                              # Hyprland is busy: wait up to 0.8 s
+            time.sleep(.1)
+            if clicks['got'] != seen:
+                break
+        s.setblocking(False)                            # several fast clicks are checked once
+        try:
+            while s.recv(16):
+                pass
+        except BlockingIOError:
+            pass
+        s.setblocking(True)
+        if d not in hypr_ok or not clicks['got']:       # not Hyprland, or it does not report clicks
+            continue
+        lost = lost + 1 if clicks['got'] == seen else 0
+        seen = clicks['got']
+        if lost >= 2:
+            lost = 0
+            reset('auto')
+            continue
+        now = overview_state(d)
+        same = same + 1 if now and now == shape else 0
+        shape = now
+        if same >= 4:
+            same = 0
+            reset('layer')
+
+
+def hyprland_session(d):
+    try:
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(d + '/.socket2.sock')
+        log('Hyprland:', d)
+        hypr_ok.add(d)
+        hypr_focus(d)                                   # the window may have become active before we connected
+        buf = b''
+        while (chunk := s.recv(4096)):
+            buf += chunk
+            *lines, buf = buf.split(b'\n')
+            clicks['got'] += lines.count(b'custom>>gb6-click')
+            if any(l.startswith((b'activewindowv2>>', b'fullscreen>>')) for l in lines):
+                hypr_focus(d)
+    except OSError as e:
+        log('Hyprland socket:', e)
+    if d in hypr_ok:
+        log('Hyprland has gone:', d)
+    hypr_ok.discard(d)
+    hypr_seen.discard(d)
+    apply_focus({}, False)                              # without Hyprland nothing is known about windows
+    hypr_lost.set()
+
+
+def hyprland_scan():
+    for sock in glob.glob(f'{RUN}/hypr/*/.socket2.sock'):
+        d = os.path.dirname(sock)
+        if d not in hypr_seen:
+            hypr_seen.add(d)
+            threading.Thread(target=hyprland_session, args=(d,), daemon=True).start()
+    return False
+
+
+def hyprland_loop():
+    """The service starts before Hyprland, and the event socket appears later than its folder: look for it until connected."""
+    n = 0
+    while True:
+        hyprland_scan()
+        time.sleep(.5 if n < 240 else 5)
+        n += 1
+        while hypr_ok:                                  # connected: sleep until the connection is lost
+            hypr_lost.clear()
+            if hypr_ok:
+                hypr_lost.wait()
+            n = 0
+
+
+def kwin_script():
+    r = subprocess.run(['busctl', '--user', 'status', 'org.kde.KWin'], capture_output=True)
+    if r.returncode != 0:
+        return
+    subprocess.run(['kwriteconfig6', '--file', 'kwinrc', '--group', 'Plugins', '--key', 'galaxybook6-gamewatchEnabled', 'true'])
+    # Always load the script again: after a package update KWin could still hold the old one.
+    subprocess.run(['busctl', '--user', 'call', 'org.kde.KWin', '/Scripting', 'org.kde.kwin.Scripting',
+                    'unloadScript', 's', 'galaxybook6-gamewatch'], capture_output=True)
+    if True:
+        subprocess.run(['busctl', '--user', 'call', 'org.kde.KWin', '/Scripting', 'org.kde.kwin.Scripting', 'loadScript', 'ss',
+                        '/usr/share/kwin/scripts/galaxybook6-gamewatch/contents/code/main.js', 'galaxybook6-gamewatch'], capture_output=True)
+        subprocess.run(['busctl', '--user', 'call', 'org.kde.KWin', '/Scripting', 'org.kde.kwin.Scripting', 'start'], capture_output=True)
+    log('Plasma: KWin script galaxybook6-gamewatch is on')
+
+
+# ---------- mice ----------
+
+udev = GUdev.Client.new(['input'])
+
+
+def mice():
+    found = []
+    for dev in udev.query_by_subsystem('input'):
+        node = dev.get_device_file() or ''
+        if not re.fullmatch(r'/dev/input/event\d+', node):
+            continue
+        p = dev.get_property
+        if p('ID_INPUT_MOUSE') != '1' or '/devices/virtual/' in (dev.get_sysfs_path() or ''):
+            continue
+        if any(p(k) == '1' for k in ('ID_INPUT_KEYBOARD', 'ID_INPUT_TOUCHPAD', 'ID_INPUT_TABLET', 'ID_INPUT_JOYSTICK')):
+            continue
+        if p('ID_BUS') not in ('usb', 'bluetooth'):
+            continue                      # the touchpad (i2c), its PS/2 emulation and other built-in devices are left alone
+        parent = dev.get_parent()
+        if parent is None:
+            continue
+        name = (parent.get_sysfs_attr('name') or '').strip()
+        vid = (parent.get_sysfs_attr('id/vendor') or '').strip().lower()
+        pid = (parent.get_sysfs_attr('id/product') or '').strip().lower()
+        if not name or not vid or name in VIRTUAL_NAMES:
+            continue
+        if not os.access(node, os.R_OK):
+            log(f'no access to {node} ({name}): the udev rule has not been applied yet')
+            continue
+        found.append((vid, pid, name, node))
+    return sorted(found)
+
+
+def pointer_nodes():
+    """Nodes that show movement: the mice and the engine's virtual mouse (it grabs the mice themselves)."""
+    out = [m[3] for m in mice()]
+    for n in glob.glob('/sys/class/input/event*'):
+        if games.read(f'{n}/device/name').strip() in VIRTUAL_NAMES:
+            out.append(f'/dev/input/{os.path.basename(n)}')
+    return out
+
+
+def settings_text():
+    try:
+        text = open(SETTINGS).read()
+    except OSError:
+        text = open('/usr/share/galaxybook6-autoscroll/settings.toml').read()
+    keep, skip = [], False
+    for line in text.splitlines():
+        h = line.strip()
+        if h.startswith('['):
+            skip = h.strip('[] ').startswith('device_match')
+        if skip or re.match(r'\s*(watch_config|device|suppress_motion_while_pending|suppress_motion_while_scrolling)\s*=', line):
+            continue
+        keep.append(line)
+    return '\n'.join(keep)
+
+
+def systemd(method, unit):
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    try:
+        bus.call_sync('org.freedesktop.systemd1', '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager',
+                      method, GLib.Variant('(ss)', (unit, 'replace')), None, 0, 10000, None)
+    except GLib.Error as e:
+        log(f'systemd {method} {unit}:', e.message)
+
+
+last = {'key': None}
+
+
+def sync():
+    devs = mice()
+    try:
+        body = settings_text()
+        tomllib.loads(body)
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        log('error in settings.toml, keeping the old settings:', e)
+        return
+    key = (body, tuple(devs))
+    if key == last['key']:
+        return
+    last['key'] = key
+    if not devs:
+        log('no mice, Wheeltani is stopped')
+        systemd('StopUnit', ENGINE)
+        state['engine'] = False
+        publish()
+        return
+    # as in Windows: the cursor moves while scrolling (the window is held by BTN_TASK, see gb6-overlay.patch)
+    out = 'watch_config = false\nsuppress_motion_while_pending = false\nsuppress_motion_while_scrolling = false\n' + body + '\n'
+    for vid, pid, name, _ in devs:
+        out += f'\n[[device_match]]\nvendor_id = "{vid}"\nproduct_id = "{pid}"\nname = {json.dumps(name, ensure_ascii=False)}\n'
+    os.makedirs(os.path.dirname(OUT), mode=0o700, exist_ok=True)
+    with open(OUT + '.tmp', 'w') as f:
+        f.write(out)
+    os.replace(OUT + '.tmp', OUT)
+    log('mice:', '; '.join(f'{n} ({v}:{p}, {node})' for v, p, n, node in devs))
+    if state['paused']:                     # a game or full screen: do not start the engine, the config is written already
+        state['engine'] = True
+        return
+    if state['engine']:
+        r = subprocess.run(['wlw', '--reload'], capture_output=True, text=True)
+        if r.returncode == 0:
+            return
+        log('wlw --reload:', (r.stderr or r.stdout).strip()[:200], ', restarting')
+        systemd('RestartUnit', ENGINE)
+    else:
+        systemd('StartUnit', ENGINE)
+        state['engine'] = True
+    publish()
+    GLib.timeout_add(1500, refocus)
+
+
+def refocus():
+    threading.Thread(target=apply_focus, args=(state['win'], None, True), daemon=True).start()
+    return False
+
+
+pending = {'id': 0}
+
+
+def schedule(*_):
+    """Many uevents of one connection: rebuild once after 0.4 s."""
+    if pending['id']:
+        GLib.source_remove(pending['id'])
+
+    def run():
+        pending['id'] = 0
+        sync()
+        return False
+    pending['id'] = GLib.timeout_add(400, run)
+
+
+def main():
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    bus.register_object(f'/{BUS.replace(".", "/")}', Gio.DBusNodeInfo.new_for_xml(XML).interfaces[0], on_call)
+    Gio.bus_own_name_on_connection(bus, BUS, Gio.BusNameOwnerFlags.NONE, None, None)
+    udev.connect('uevent', schedule)
+
+    os.makedirs(CONF_DIR, exist_ok=True)
+    mons = []
+    m = Gio.File.new_for_path(CONF_DIR).monitor_directory(Gio.FileMonitorFlags.NONE, None)
+    m.connect('changed', lambda mon, f, o, ev: f.get_basename() == 'settings.toml' and schedule())
+    mons.append(m)
+
+    systemd('StopUnit', ENGINE)          # start from a clean state after a restart of the manager
+    sync()
+    kwin_script()
+    threading.Thread(target=capture_loop, daemon=True).start()
+    threading.Thread(target=hyprland_loop, daemon=True).start()
+    threading.Thread(target=click_loop, daemon=True).start()
+    GLib.MainLoop().run()
+
+
+main()

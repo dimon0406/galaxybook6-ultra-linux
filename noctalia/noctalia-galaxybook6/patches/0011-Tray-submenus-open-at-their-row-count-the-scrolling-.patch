@@ -1,0 +1,289 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:33:23 +0300
+Subject: [PATCH] Tray submenus open at their row: count the scrolling, slide
+ only as far as needed
+
+The row's position was taken inside of the scrolled list and used as a position in the window.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lib/wayland/popup_surface.cpp |  22 ++++++-
+ lib/wayland/popup_surface.h   |   7 +++
+ src/shell/tray/tray_menu.cpp  | 106 ++++++++++++++++++++++++----------
+ src/shell/tray/tray_menu.h    |   5 ++
+ 4 files changed, 107 insertions(+), 33 deletions(-)
+
+diff --git a/lib/wayland/popup_surface.cpp b/lib/wayland/popup_surface.cpp
+index 4aff5ab..cd75970 100644
+--- a/lib/wayland/popup_surface.cpp
++++ b/lib/wayland/popup_surface.cpp
+@@ -33,7 +33,8 @@ namespace {
+     }
+ 
+     xdg_positioner_set_size(
+-        positioner, static_cast<std::int32_t>(config.width), static_cast<std::int32_t>(config.height)
++        positioner, std::max(1, static_cast<std::int32_t>(config.width) - config.insetLeft - config.insetRight),
++        std::max(1, static_cast<std::int32_t>(config.height) - config.insetTop - config.insetBottom)
+     );
+     xdg_positioner_set_anchor_rect(positioner, config.anchorX, config.anchorY, config.anchorWidth, config.anchorHeight);
+     xdg_positioner_set_anchor(positioner, config.anchor);
+@@ -62,6 +63,18 @@ PopupSurface::~PopupSurface() {
+   destroyRoleObjects();
+ }
+ 
++void PopupSurface::applyWindowGeometry() {
++  const auto& c = m_config;
++  if (m_xdgSurface == nullptr || (c.insetLeft == 0 && c.insetTop == 0 && c.insetRight == 0 && c.insetBottom == 0)) {
++    return;
++  }
++  xdg_surface_set_window_geometry(
++      m_xdgSurface, c.insetLeft, c.insetTop,
++      std::max(1, static_cast<std::int32_t>(c.width) - c.insetLeft - c.insetRight),
++      std::max(1, static_cast<std::int32_t>(c.height) - c.insetTop - c.insetBottom)
++  );
++}
++
+ void PopupSurface::wireGrab() {
+   // When a focus_grab host is active, xdg_popup_grab conflicts with it on
+   // Hyprland (the compositor sends popup_done shortly after the focus_grab
+@@ -141,6 +154,7 @@ bool PopupSurface::initialize(const PopupParentAttach& attachToParent, wl_output
+   }
+ 
+   xdg_popup_add_listener(m_popup, &kPopupListener, this);
++  applyWindowGeometry();
+   attachToParent(m_popup);
+ 
+   wireGrab();
+@@ -189,6 +203,7 @@ bool PopupSurface::resize(std::uint32_t width, std::uint32_t height, bool commit
+   m_config.height = height;
+   m_pendingWidth = width;
+   m_pendingHeight = height;
++  applyWindowGeometry();
+ 
+   // Update our render target immediately so async menu hydration does not leave
+   // the next frame clipped to the placeholder popup size while waiting for the
+@@ -258,10 +273,10 @@ void PopupSurface::handlePopupConfigure(
+   self->m_configuredX = x;
+   self->m_configuredY = y;
+   if (width > 0) {
+-    self->m_pendingWidth = static_cast<std::uint32_t>(width);
++    self->m_pendingWidth = static_cast<std::uint32_t>(width + self->m_config.insetLeft + self->m_config.insetRight);
+   }
+   if (height > 0) {
+-    self->m_pendingHeight = static_cast<std::uint32_t>(height);
++    self->m_pendingHeight = static_cast<std::uint32_t>(height + self->m_config.insetTop + self->m_config.insetBottom);
+   }
+ }
+ 
+@@ -333,6 +348,7 @@ bool PopupSurface::initializeAsChild(xdg_surface* parentXdgSurface, wl_output* o
+   }
+ 
+   xdg_popup_add_listener(m_popup, &kPopupListener, this);
++  applyWindowGeometry();
+ 
+   wireGrab();
+ 
+diff --git a/lib/wayland/popup_surface.h b/lib/wayland/popup_surface.h
+index 1065537..0771ff6 100644
+--- a/lib/wayland/popup_surface.h
++++ b/lib/wayland/popup_surface.h
+@@ -26,6 +26,12 @@ struct PopupSurfaceConfig {
+   std::uint32_t constraintAdjustment = 0;
+   std::int32_t offsetX = 0;
+   std::int32_t offsetY = 0;
++  // Margins of the surface outside of its window geometry (the shadow). The compositor then places and
++  // constrains the visible window, not the shadow; the parent of a nested popup is its geometry too.
++  std::int32_t insetLeft = 0;
++  std::int32_t insetTop = 0;
++  std::int32_t insetRight = 0;
++  std::int32_t insetBottom = 0;
+   std::uint32_t serial = 0;
+   bool grab = true;
+   bool reactive = false;
+@@ -63,6 +69,7 @@ public:
+ 
+ private:
+   void destroyRoleObjects();
++  void applyWindowGeometry();
+   // Decide whether to take xdg_popup_grab vs. enroll in the active focus_grab
+   // host. Sets m_enrolledInGrabHost when we registered with the host.
+   void wireGrab();
+diff --git a/src/shell/tray/tray_menu.cpp b/src/shell/tray/tray_menu.cpp
+index 953507b..96065e7 100644
+--- a/src/shell/tray/tray_menu.cpp
++++ b/src/shell/tray/tray_menu.cpp
+@@ -971,6 +971,7 @@ void TrayMenu::buildScene(MenuInstance& inst, uint32_t width, uint32_t height) {
+       .radius = 0.0F,
+       .width = inst.chrome.contentWidth,
+       .height = inst.chrome.contentHeight,
++      .onScrollChanged = [this](float) { DeferredCall::callLater([this] { followScroll(0); }); },
+       .configure = [this, &inst](ScrollView& view) {
+         view.setPosition(inst.chrome.contentX(), inst.chrome.contentY());
+         view.clearFill();
+@@ -1124,6 +1125,64 @@ void TrayMenu::closeSubmenusFrom(std::size_t levelIndex) {
+   }
+ }
+ 
++// rowCenterY is measured in the parent's list. On the screen the list is moved by its scrolling, and the
++// popup is placed relative to the parent's window: the main menu's whole surface or a submenu's card.
++PopupSurfaceConfig TrayMenu::submenuPlacement(
++    std::size_t levelIndex, const MenuInstance& parent, const MenuInstance& submenu, float rowCenterY
++) const {
++  const float scale = contentScale();
++  const auto subGap = std::max(1, static_cast<std::int32_t>(std::lround(4.0F * scale)));
++  const auto parentWidth = static_cast<std::int32_t>(std::lround(parent.chrome.contentWidth));
++  const float originX = levelIndex == 0 ? parent.chrome.contentX() : 0.0F;
++  const float originY = levelIndex == 0 ? parent.chrome.contentY() : 0.0F;
++  const float rowTop = rowCenterY - Style::controlHeightSm * scale * 0.5F - parent.scrollState.offset;
++  const auto top = static_cast<std::int32_t>(std::lround(originY + rowTop));
++  // The anchor has to stay inside of the parent; a row cut off by the edge keeps its place by the offset.
++  const auto maxAnchorY = static_cast<std::int32_t>(std::lround(originY + parent.chrome.contentHeight)) - 1;
++  const auto anchorY = std::clamp(top, 0, std::max(0, maxAnchorY));
++  const bool isRight = submenu.submenuDirection == ContextSubmenuDirection::Right;
++
++  // The gap goes into the anchor rect: offsetX may not be mirrored on flip_x. Vertically only slide: it moves
++  // the popup just as far as it needs to fit, a flip would jump to the other edge of the row.
++  return PopupSurfaceConfig{
++      .anchorX = static_cast<std::int32_t>(std::lround(originX)) - subGap,
++      .anchorY = anchorY,
++      .anchorWidth = parentWidth + (2 * subGap),
++      .anchorHeight = 1,
++      .width = submenu.chrome.surfaceWidth,
++      .height = submenu.chrome.surfaceHeight,
++      .anchor = isRight ? XDG_POSITIONER_ANCHOR_TOP_RIGHT : XDG_POSITIONER_ANCHOR_TOP_LEFT,
++      .gravity = isRight ? XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT : XDG_POSITIONER_GRAVITY_BOTTOM_LEFT,
++      .constraintAdjustment = kPopupConstraintAdjust & ~XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y,
++      .offsetX = 0,
++      .offsetY = top - anchorY,
++      .insetLeft = submenu.chrome.bleed.left,
++      .insetTop = submenu.chrome.bleed.up,
++      .insetRight = submenu.chrome.bleed.right,
++      .insetBottom = submenu.chrome.bleed.down,
++      .serial = m_wayland->lastInputSerial(),
++      .grab = (m_focusGrab == nullptr),
++  };
++}
++
++// The list with the row of an open submenu was scrolled: the submenu goes along, and closes with its row gone.
++void TrayMenu::followScroll(std::size_t levelIndex) {
++  if (levelIndex >= m_submenuLevels.size() || m_submenuLevels[levelIndex].instance == nullptr) {
++    return;
++  }
++  const MenuInstance* parent = levelIndex == 0 ? m_instance.get() : m_submenuLevels[levelIndex - 1].instance.get();
++  if (parent == nullptr) {
++    return;
++  }
++  auto& level = m_submenuLevels[levelIndex];
++  const float center = level.rowCenterY - parent->scrollState.offset;
++  if (center < 0.0F || center > parent->chrome.contentHeight) {
++    closeSubmenusFrom(levelIndex);
++    return;
++  }
++  level.instance->surface->repositionAnchor(submenuPlacement(levelIndex, *parent, *level.instance, level.rowCenterY));
++}
++
+ void TrayMenu::openSubmenuAtLevel(std::size_t levelIndex, std::int32_t parentEntryId, float rowCenterY) {
+   closeSubmenusFrom(levelIndex);
+ 
+@@ -1163,13 +1222,19 @@ void TrayMenu::openSubmenuAtLevel(std::size_t levelIndex, std::int32_t parentEnt
+   level.parentEntryId = parentEntryId;
+   m_tray->notifyMenuOpened(m_activeItemId, parentEntryId);
+ 
+-  const auto parentContentX = static_cast<std::int32_t>(std::lround(parentMenu->chrome.contentX()));
+   const auto parentWidth = static_cast<std::int32_t>(std::lround(parentMenu->chrome.contentWidth));
+-  const auto parentX = parentMenu->surface->configuredX() + parentContentX;
+-  const float scale = contentScale();
+-  const auto rowTop = static_cast<std::int32_t>(std::lround(rowCenterY - Style::controlHeightSm * scale * 0.5F));
+-  const auto rowH = std::max(1, static_cast<std::int32_t>(std::lround(Style::controlHeightSm * scale)));
+-  const auto subGap = std::max(1, static_cast<std::int32_t>(std::lround(4.0F * scale)));
++  // configuredX is relative to the parent popup: add up the chain. The main menu is placed by its whole
++  // surface, submenus by their visible card.
++  std::int32_t parentX =
++      m_instance->surface->configuredX() + static_cast<std::int32_t>(std::lround(m_instance->chrome.contentX()));
++  for (std::size_t i = 0; i < levelIndex; ++i) {
++    const auto& parent = m_submenuLevels[i].instance;
++    parentX += parent->surface->configuredX();
++    if (i == 0) {
++      parentX -= static_cast<std::int32_t>(std::lround(m_instance->chrome.contentX()));
++    }
++  }
++  const auto subGap = std::max(1, static_cast<std::int32_t>(std::lround(4.0F * contentScale())));
+ 
+   const auto chrome = popup_chrome::computeGeometry(
+       menuWidth(level.entries, parentMenu->output), static_cast<float>(submenuHeightPx(level.entries)),
+@@ -1192,15 +1257,8 @@ void TrayMenu::openSubmenuAtLevel(std::size_t levelIndex, std::int32_t parentEnt
+       isRight = true;
+     }
+   }
+-
+-  // applyToConfig would put the bleed in offsetX, which compositors may not mirror on flip_x.
+-  // Put the gap and bleed in the anchor rect instead so either side keeps the same gap.
+-  const std::int32_t anchorX = parentContentX - subGap + chrome.bleed.right;
+-  const std::int32_t anchorWidth = parentWidth + (2 * subGap) - chrome.bleed.left - chrome.bleed.right;
+-  const std::int32_t anchorY = static_cast<std::int32_t>(std::lround(parentMenu->chrome.contentY())) + rowTop;
+-  const std::uint32_t anchor = isRight ? XDG_POSITIONER_ANCHOR_TOP_RIGHT : XDG_POSITIONER_ANCHOR_TOP_LEFT;
+-  const std::uint32_t gravity = isRight ? XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT : XDG_POSITIONER_GRAVITY_BOTTOM_LEFT;
+   const auto subDir = isRight ? ContextSubmenuDirection::Right : ContextSubmenuDirection::Left;
++  level.rowCenterY = rowCenterY;
+ 
+   auto inst = std::make_unique<MenuInstance>();
+   inst->output = parentMenu->output;
+@@ -1216,22 +1274,7 @@ void TrayMenu::openSubmenuAtLevel(std::size_t levelIndex, std::int32_t parentEnt
+   });
+   inst->surface->setDismissedCallback([this, levelIndex] { closeSubmenusFrom(levelIndex); });
+ 
+-  auto popupConfig = PopupSurfaceConfig{
+-      .anchorX = anchorX,
+-      .anchorY = anchorY,
+-      .anchorWidth = anchorWidth,
+-      .anchorHeight = rowH,
+-      .width = chrome.surfaceWidth,
+-      .height = chrome.surfaceHeight,
+-      .anchor = anchor,
+-      .gravity = gravity,
+-      .constraintAdjustment = kPopupConstraintAdjust,
+-      .offsetX = 0,
+-      .offsetY = popup_chrome::adjustedOffsetY(0, chrome, popup_chrome::VerticalAttachment::Top),
+-      .serial = m_wayland->lastInputSerial(),
+-      .grab = (m_focusGrab == nullptr),
+-  };
+-
++  const auto popupConfig = submenuPlacement(levelIndex, *parentMenu, *inst, rowCenterY);
+   xdg_surface* parentXdg = parentMenu->surface->xdgSurface();
+   if (!inst->surface->initializeAsChild(parentXdg, parentMenu->output, popupConfig)) {
+     kLog.debug("tray submenu: failed to create child popup surface");
+@@ -1318,6 +1361,9 @@ void TrayMenu::buildSubmenuScene(std::size_t levelIndex, MenuInstance& inst, uin
+       .radius = 0.0F,
+       .width = inst.chrome.contentWidth,
+       .height = inst.chrome.contentHeight,
++      .onScrollChanged = [this, levelIndex](float) {
++        DeferredCall::callLater([this, levelIndex] { followScroll(levelIndex + 1); });
++      },
+       .configure = [this, &inst](ScrollView& view) {
+         view.setPosition(inst.chrome.contentX(), inst.chrome.contentY());
+         view.clearFill();
+diff --git a/src/shell/tray/tray_menu.h b/src/shell/tray/tray_menu.h
+index 15c40b9..cb72a69 100644
+--- a/src/shell/tray/tray_menu.h
++++ b/src/shell/tray/tray_menu.h
+@@ -75,6 +75,10 @@ private:
+   void openSubmenuAtLevel(std::size_t levelIndex, std::int32_t parentEntryId, float rowCenterY);
+   void closeSubmenu();
+   void closeSubmenusFrom(std::size_t levelIndex);
++  void followScroll(std::size_t levelIndex);
++  PopupSurfaceConfig submenuPlacement(
++      std::size_t levelIndex, const MenuInstance& parent, const MenuInstance& submenu, float rowCenterY
++  ) const;
+   void prepareSubmenuFrame(std::size_t levelIndex, MenuInstance& inst, bool needsUpdate, bool needsLayout);
+   void buildSubmenuScene(std::size_t levelIndex, MenuInstance& inst, uint32_t width, uint32_t height);
+   std::optional<TrayItemInfo> activeTrayItem() const;
+@@ -104,6 +108,7 @@ private:
+     std::int32_t parentEntryId = 0;
+     std::int32_t pendingParentEntryId = 0;
+     float pendingRowCenterY = 0.0F;
++    float rowCenterY = 0.0F; // of the parent row, in the parent's list
+     std::unique_ptr<MenuInstance> instance;
+   };
+   std::vector<SubmenuLevel> m_submenuLevels;

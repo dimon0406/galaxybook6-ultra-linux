@@ -1,0 +1,593 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:14:37 +0300
+Subject: [PATCH] Workspace overview: close into the window under the pointer
+
+Three fingers down, or Enter, open what is highlighted: a window of this
+workspace, another workspace or a hidden window. It grows to its place
+with the fingers; moving them back keeps the overview open.
+Tray menus: an open submenu follows changes of its rows.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/dbus/tray/tray_service.cpp            |   7 +-
+ src/shell/overview/workspace_overview.cpp | 302 +++++++++++++++++++---
+ src/shell/overview/workspace_overview.h   |  20 ++
+ 3 files changed, 298 insertions(+), 31 deletions(-)
+
+diff --git a/src/dbus/tray/tray_service.cpp b/src/dbus/tray/tray_service.cpp
+index dc301db..2709cb8 100644
+--- a/src/dbus/tray/tray_service.cpp
++++ b/src/dbus/tray/tray_service.cpp
+@@ -1095,6 +1095,9 @@ void TrayService::requestMenuLayoutAfterAboutToShow(
+           }
+ 
+           const auto before = entriesForParent(replyCache.entriesById, replyCache.childrenByParent, parentId);
++          // An open submenu shows rows that the root list does not have.
++          const auto entriesBefore = replyCache.entriesById;
++          const auto childrenBefore = replyCache.childrenByParent;
+           replyCache.loadingParents.erase(parentId);
+ 
+           if (error.has_value()) {
+@@ -1163,7 +1166,9 @@ void TrayService::requestMenuLayoutAfterAboutToShow(
+             return;
+           }
+ 
+-          if (before != after) {
++          if (before != after
++              || entriesBefore != replyCache.entriesById
++              || childrenBefore != replyCache.childrenByParent) {
+             emitChanged();
+           }
+         });
+diff --git a/src/shell/overview/workspace_overview.cpp b/src/shell/overview/workspace_overview.cpp
+index 4034270..2c9016c 100644
+--- a/src/shell/overview/workspace_overview.cpp
++++ b/src/shell/overview/workspace_overview.cpp
+@@ -50,6 +50,7 @@ namespace {
+   constexpr float kSlideTravel = 420.0F;
+   constexpr float kOpenMs = 240.0F;
+   constexpr float kCloseMs = 200.0F;
++  constexpr float kZoomMs = 340.0F;
+   constexpr float kSlideMs = 260.0F;
+   constexpr float kRelayoutMs = 200.0F;
+   // Previews are live at up to 30 frames a second; a still window costs nothing.
+@@ -141,6 +142,9 @@ struct WorkspaceOverview::Window {
+   Rect from;
+   float t = 1.0F;
+   bool placed = false;
++  Rect fly; // where it was at m_flyBase
++  bool flying = false;
++  Rect miniRect;
+ 
+   std::unique_ptr<ToplevelLiveCapture::Stream> stream;
+   TextureHandle bound;
+@@ -262,23 +266,44 @@ void WorkspaceOverview::onGesture(std::string_view data) {
+     m_phase = Phase::Tracking;
+     m_trackBase = m_progress;
+     m_trackUp = up;
++    m_trackNow = m_trackPeak = 0.0F;
++    if (!up) {
++      endDrag(false);
++      m_aim = pointed();
++      m_aimed = true;
++      if (const int zoom = zoomDesk(); zoom >= 0) {
++        for (auto& [address, window] : m_windows) { // its pictures may be old
++          if (window->desk == zoom && window->stream != nullptr) {
++            window->stream->request();
++          }
++        }
++      }
++      redraw();
++    }
+     return;
+   }
+   if (verb == "move" && m_phase == Phase::Tracking) {
+-    m_progress = std::clamp(m_trackBase + parseFloat(arg) / kTravel, 0.0F, 1.0F);
++    m_trackNow = parseFloat(arg);
++    m_trackPeak = std::min(m_trackPeak, m_trackNow);
++    // The desktop below shows through at the very end; it must have the new window or workspace by then.
++    m_progress = std::clamp(m_trackBase + m_trackNow / kTravel, holdsOpaque() ? kFadePart : 0.0F, 1.0F);
+     redraw();
+     return;
+   }
+   if (verb == "side" && m_phase == Phase::Tracking) {
+     // The fingers went sideways after all: the neighbouring workspace. Done here, because Hyprland returns to the old
+     // one together with the keyboard when the overview lets go of it.
++    m_aim = {};
+     switchWorkspace(m_current + (arg == "next" ? 1 : -1));
+     return;
+   }
+   if (verb == "end" && m_phase == Phase::Tracking) {
+     // Not far enough: back to where the fingers started.
+-    if (arg == "1" ? m_trackUp : m_trackBase > 0.5F) {
++    const bool back = !m_trackUp && m_trackNow - m_trackPeak > std::max(40.0F, -0.35F * m_trackPeak);
++    if (arg == "1" ? m_trackUp || back : m_trackBase > 0.5F) {
+       open();
++    } else if (arg == "1") {
++      follow(m_aim);
+     } else {
+       close();
+     }
+@@ -332,6 +357,9 @@ bool WorkspaceOverview::start(bool tracking) {
+     }
+   }
+   m_shown = false;
++  m_aim = m_drawnLit = {};
++  m_aimed = m_byKeys = false;
++  m_zoom = -1;
+   loadWallpaper();
+   // The first copy of a session makes the compositor draw a frame, so this works on a still screen as well.
+   for (auto& [address, window] : m_windows) {
+@@ -350,6 +378,13 @@ void WorkspaceOverview::open() {
+   if (m_phase == Phase::Closing) {
+     m_chosen.clear();
+     m_returnDesk.clear();
++    if (m_zoom >= 0) {
++      m_zoom = -1;
++      m_scroll = static_cast<float>(m_current);
++    }
++    for (auto& [address, window] : m_windows) {
++      window->flying = false;
++    }
+     m_surface->setClickThrough(false);
+     m_surface->setKeyboardInteractivity(LayerShellKeyboard::Exclusive);
+   }
+@@ -405,7 +440,9 @@ void WorkspaceOverview::settle(float target) {
+   m_animations.cancel(m_progressAnim);
+   m_progressAnim = 0;
+   const float way = std::abs(target - m_progress);
+-  const float full = target > 0.5F ? kOpenMs : kCloseMs;
++  // Below, the compositor still slides the new workspace or window into place.
++  const bool changing = target < 0.5F && holdsOpaque();
++  const float full = target > 0.5F ? kOpenMs : changing ? kZoomMs : kCloseMs;
+   const auto session = m_session;
+   const auto done = [this, session, target] {
+     if (m_session != session) {
+@@ -414,6 +451,8 @@ void WorkspaceOverview::settle(float target) {
+     m_progressAnim = 0;
+     if (target > 0.5F) {
+       m_phase = Phase::Open;
++      m_aim = {};
++      m_aimed = false;
+       redraw();
+     } else {
+       DeferredCall::callLater([this, session] {
+@@ -429,7 +468,8 @@ void WorkspaceOverview::settle(float target) {
+     return;
+   }
+   m_progressAnim = m_animations.animate(
+-      m_progress, target, std::max(80.0F, full * std::sqrt(way)), Easing::EaseOutCubic,
++      m_progress, target, std::max(changing ? 300.0F : 80.0F, full * std::sqrt(way)),
++      changing ? Easing::EaseOutQuad : Easing::EaseOutCubic,
+       [this](float value) {
+         m_progress = value;
+         redraw();
+@@ -701,10 +741,24 @@ void WorkspaceOverview::refresh() {
+   if (m_phase == Phase::Closed || m_phase == Phase::Closing) {
+     return;
+   }
++  const int aimed = m_aimed && m_aim.desk >= 0 && m_aim.desk < static_cast<int>(m_desks.size())
++      ? m_desks[static_cast<std::size_t>(m_aim.desk)].id
++      : 0;
+   if (!readCompositor()) {
+     abort();
+     return;
+   }
++  if (m_aimed) { // things may have moved under the fingers
++    const auto window = m_windows.find(m_aim.window);
++    const auto desk = std::ranges::find(m_desks, aimed, &Desk::id);
++    if (window != m_windows.end()) {
++      m_aim.desk = window->second->desk;
++    } else if (!m_aim.window.empty() || desk == m_desks.end()) {
++      m_aim = {};
++    } else {
++      m_aim.desk = static_cast<int>(desk - m_desks.begin());
++    }
++  }
+   if (m_dragging && !m_windows.contains(m_pressed)) {
+     m_dragging = false;
+     m_pressed.clear();
+@@ -772,7 +826,14 @@ void WorkspaceOverview::activate(const std::string& chosen) {
+     return;
+   }
+   if (it->second->hidden && !m_desks.empty()) {
+-    // Onto this workspace first, so that the preview flies to the place where the window opens.
++    // Onto this workspace first, so that the preview flies to the place where the window opens. The other windows make
++    // room for it: everything goes from where it is seen now.
++    std::map<std::string, Rect> seen;
++    for (const auto& [key, window] : m_windows) {
++      if (window->hidden || window->desk == m_current) {
++        seen.emplace(key, shownRect(*window));
++      }
++    }
+     moveWindow(address, m_current);
+     const auto session = m_session;
+     if (!readCompositor() || m_session != session || !m_windows.contains(address)) {
+@@ -781,6 +842,13 @@ void WorkspaceOverview::activate(const std::string& chosen) {
+     }
+     m_sceneDirty = true; // the workspaces have been read anew
+     layoutDesks(true);
++    m_flyBase = std::max(m_progress, kFadePart + 0.02F);
++    for (const auto& [key, rect] : seen) {
++      if (const auto found = m_windows.find(key); found != m_windows.end() && found->second->desk == m_current) {
++        found->second->fly = rect;
++        found->second->flying = true;
++      }
++    }
+     if (auto& stream = m_windows.at(address)->stream; stream != nullptr) {
+       stream->request();
+     }
+@@ -790,6 +858,101 @@ void WorkspaceOverview::activate(const std::string& chosen) {
+   focusLater(address);
+ }
+ 
++// Closing into what was chosen by the pointer or the arrows.
++void WorkspaceOverview::follow(const Aim& aim) {
++  const auto it = m_windows.find(aim.window);
++  const bool window = !aim.window.empty() && it != m_windows.end();
++  if (window && it->second->hidden) {
++    activate(aim.window);
++    return;
++  }
++  const int desk = window ? it->second->desk : aim.desk;
++  if (desk >= 0 && desk < static_cast<int>(m_desks.size()) && desk != m_current) {
++    dispatch(std::format("hl.dsp.focus({{ workspace = \"{}\" }})", target(m_desks[static_cast<std::size_t>(desk)])));
++    m_zoom = desk; // the page of the old workspace stays below the growing picture
++    m_current = desk;
++  }
++  if (window) {
++    activate(aim.window);
++  } else {
++    close();
++  }
++}
++
++WorkspaceOverview::Aim WorkspaceOverview::pointed() {
++  if (!m_pointerInside || m_dragging || m_sliding) {
++    return {};
++  }
++  if (const Window* window = windowAt(m_px, m_py); window != nullptr) {
++    return Aim{.window = window->address, .desk = window->desk};
++  }
++  Aim aim{.window = {}, .desk = deskAt(m_px, m_py)};
++  if (aim.desk >= 0) {
++    const Rect tile = deskRect(static_cast<std::size_t>(aim.desk));
++    const Window* found = nullptr;
++    for (const auto& [address, window] : m_windows) {
++      if (window->desk == aim.desk
++          && window->miniRect.contains(m_px - tile.x, m_py - tile.y)
++          && (found == nullptr
++              || std::pair(!window->floating, window->focusOrder) < std::pair(!found->floating, found->focusOrder))) {
++        found = window.get();
++      }
++    }
++    if (found != nullptr) {
++      aim.window = found->address;
++    }
++  }
++  return aim;
++}
++
++// What is highlighted: exactly what the gesture or Enter opens.
++WorkspaceOverview::Aim WorkspaceOverview::lit() {
++  if (m_phase == Phase::Closing) {
++    return {};
++  }
++  if (m_aimed) {
++    return m_aim;
++  }
++  if (m_byKeys) {
++    const auto it = m_windows.find(m_selected);
++    return it == m_windows.end() ? Aim{} : Aim{.window = m_selected, .desk = it->second->desk};
++  }
++  return pointed();
++}
++
++int WorkspaceOverview::zoomDesk() const {
++  if (m_zoom >= 0) {
++    return m_zoom;
++  }
++  return m_aimed && m_aim.desk != m_current && m_aim.desk < static_cast<int>(m_desks.size()) ? m_aim.desk : -1;
++}
++
++// The desktop below is not yet what the overview ends with.
++bool WorkspaceOverview::holdsOpaque() const {
++  if (zoomDesk() >= 0) {
++    return true;
++  }
++  const std::string& address = m_phase == Phase::Closing ? m_chosen : m_aimed ? m_aim.window : m_chosen;
++  const auto it = m_windows.find(address);
++  return it != m_windows.end() && (it->second->hidden || it->second->flying);
++}
++
++// Where a hidden window will open, before the compositor has laid it out: exact when it will be alone or floats.
++WorkspaceOverview::Rect WorkspaceOverview::landing(const Window& window) const {
++  if (window.floating) {
++    return window.real;
++  }
++  const bool alone = std::ranges::none_of(m_windows, [this](const auto& item) {
++    return item.second->desk == m_current && !item.second->floating;
++  });
++  if (alone) {
++    return Rect{.x = 0.0F, .y = 0.0F, .w = m_width, .h = m_height};
++  }
++  const float w = std::min(m_width * 0.62F, m_height * 0.62F * window.cell.w / std::max(1.0F, window.cell.h));
++  const float h = w * window.cell.h / std::max(1.0F, window.cell.w);
++  return Rect{.x = (m_width - w) * 0.5F, .y = (m_height - h) * 0.5F, .w = w, .h = h};
++}
++
+ void WorkspaceOverview::focusLater(const std::string& address) {
+   m_chosen = address;
+   const auto session = m_session;
+@@ -1288,6 +1451,28 @@ WorkspaceOverview::Rect WorkspaceOverview::shownRect(const Window& window) const
+       .w = mix(window.from.w, window.cell.w, window.t),
+       .h = mix(window.from.h, window.cell.h, window.t),
+   };
++  if (window.flying) {
++    // Home before the desktop begins to show through.
++    const float way = std::clamp((m_progress - kFadePart) / (m_flyBase - kFadePart), 0.0F, 1.0F);
++    return Rect{
++        .x = mix(window.real.x, window.fly.x, way),
++        .y = mix(window.real.y, window.fly.y, way),
++        .w = mix(window.real.w, window.fly.w, way),
++        .h = mix(window.real.h, window.fly.h, way),
++    };
++  }
++  if (window.hidden && m_aimed && window.address == m_aim.window) {
++    const Rect to = landing(window);
++    return Rect{
++        .x = mix(to.x, grid.x, m_progress),
++        .y = mix(to.y, grid.y, m_progress),
++        .w = mix(to.w, grid.w, m_progress),
++        .h = mix(to.h, grid.h, m_progress),
++    };
++  }
++  if (zoomDesk() >= 0) { // all of it goes under the growing picture
++    return grid;
++  }
+   if (window.hidden) { // comes up from the lower edge
+     return Rect{.x = grid.x, .y = grid.y + (1.0F - m_progress) * (m_height - m_hiddenTop), .w = grid.w, .h = grid.h};
+   }
+@@ -1374,12 +1559,13 @@ void WorkspaceOverview::buildScene() {
+       if (window->desk != static_cast<int>(i)) {
+         continue;
+       }
+-      const Rect mini{
++      window->miniRect = Rect{
+           .x = (window->real.x + originX) * k,
+           .y = (window->real.y + originY) * k,
+           .w = window->real.w * k,
+           .h = window->real.h * k,
+       };
++      const Rect& mini = window->miniRect;
+       auto plate = ui::box({
+           .out = &window->mini,
+           .fill = colorSpecFromRole(ColorRole::SurfaceContainerHigh),
+@@ -1615,28 +1801,63 @@ void WorkspaceOverview::place() {
+   }
+   const float detail = std::clamp((p - 0.6F) / 0.4F, 0.0F, 1.0F);
+   const Rect tile = deskRect(0);
+-  m_scene->strip->setPosition(0.0F, -(1.0F - p) * (tile.y + tile.h + kDeskLabel + 10.0F));
++  const Aim aim = lit();
++  m_drawnLit = aim;
++  const int zoom = zoomDesk();
++  m_scene->strip->setPosition(0.0F, zoom >= 0 ? 0.0F : -(1.0F - p) * (tile.y + tile.h + kDeskLabel + 10.0F));
++  m_scene->strip->setZIndex(zoom >= 0 ? 2 : 0);
+   const int dropDesk = m_dragging ? deskAt(m_px, m_py) : -1;
+   bool anyOnCurrent = false;
+   for (std::size_t i = 0; i < m_desks.size(); ++i) {
+     Desk& desk = m_desks[i];
+     const bool target = static_cast<int>(i) == dropDesk;
+     const bool current = static_cast<int>(i) == m_current;
+-    const bool hovered = !m_dragging && m_pointerInside && deskRect(i).contains(m_px, m_py);
++    // A window of the workspace shown below is lit there, not here.
++    const bool chosen = aim.desk == static_cast<int>(i) && (aim.desk != m_current || aim.window.empty());
++    const Rect rect = deskRect(i);
+     desk.border->setBorder(
+-        target || current ? colorSpecFromRole(ColorRole::Primary)
+-                          : scaleAlpha(colorSpecFromRole(ColorRole::OnSurface), hovered ? 0.6F : 0.2F),
+-        target || current ? 3.0F : 1.5F
++        target || current || chosen ? colorSpecFromRole(ColorRole::Primary)
++                                    : scaleAlpha(colorSpecFromRole(ColorRole::OnSurface), 0.2F),
++        chosen                  ? 5.0F
++            : target || current ? 3.0F
++                                : 1.5F
+     );
+-    desk.tile->setScale(target ? 1.06F : 1.0F);
++    if (static_cast<int>(i) == zoom) {
++      // The picture of the workspace grows until it lies exactly over the monitor.
++      const float way = std::clamp((p - kFadePart) / (1.0F - kFadePart), 0.0F, 1.0F);
++      const float grown = mix(m_monitor.w / rect.w, 1.0F, way);
++      const float left = mix(m_coverBars ? 0.0F : -m_reserved[0], rect.x, way);
++      const float top = mix(m_coverBars ? 0.0F : -m_reserved[1], rect.y, way);
++      desk.tile->setPosition(left + rect.w * (grown - 1.0F) * 0.5F, top + rect.h * (grown - 1.0F) * 0.5F);
++      desk.tile->setScale(grown);
++      desk.tile->setZIndex(1);
++      const float line = 1.0F / grown; // as thick as before on the screen
++      desk.border->setPosition(-3.0F * line, -3.0F * line);
++      desk.border->setSize(rect.w + 6.0F * line, rect.h + 6.0F * line);
++      desk.border->setRadius(6.0F * line);
++      desk.border->setBorder(colorSpecFromRole(ColorRole::Primary), 5.0F * line);
++      desk.border->setOpacity(std::clamp(3.0F * way, 0.0F, 1.0F));
++      desk.label->setOpacity(std::clamp(4.0F * way - 3.0F, 0.0F, 1.0F));
++    } else {
++      desk.tile->setPosition(rect.x, rect.y);
++      desk.tile->setScale(target || chosen ? 1.06F : 1.0F);
++      desk.tile->setZIndex(0);
++      desk.border->setPosition(-3.0F, -3.0F);
++      desk.border->setSize(rect.w + 6.0F, rect.h + 6.0F);
++      desk.border->setRadius(6.0F);
++      desk.border->setOpacity(1.0F);
++      desk.label->setOpacity(1.0F);
++    }
+     desk.page->setVisible(pageVisible(i));
+     desk.page->setPosition(std::round((static_cast<float>(i) - m_scroll) * m_width), 0.0F);
+   }
+   if (m_scene->hidden != nullptr) {
+     const Window* held = m_dragging && m_windows.contains(m_pressed) ? m_windows.at(m_pressed).get() : nullptr;
+     const bool target = held != nullptr && !held->hidden && overHidden(m_px, m_py);
+-    const float drop = (1.0F - p) * (m_height - m_hiddenTop);
+-    m_scene->hidden->setZIndex(held != nullptr && held->hidden ? 1 : 0);
++    const float drop = zoom >= 0 ? 0.0F : (1.0F - p) * (m_height - m_hiddenTop);
++    const auto aimed = m_windows.find(m_aimed ? m_aim.window : std::string{});
++    const bool rises = aimed != m_windows.end() && aimed->second->hidden;
++    m_scene->hidden->setZIndex((held != nullptr && held->hidden) || rises ? 1 : 0);
+     m_scene->hiddenPlate->setPosition(m_hiddenPlate.x, m_hiddenPlate.y + drop);
+     m_scene->hiddenPlate->setBorder(
+         target ? colorSpecFromRole(ColorRole::Primary) : scaleAlpha(colorSpecFromRole(ColorRole::OnSurface), 0.15F),
+@@ -1651,7 +1872,16 @@ void WorkspaceOverview::place() {
+     if (window->root == nullptr) {
+       continue;
+     }
+-    anyOnCurrent |= window->desk == m_current;
++    anyOnCurrent |= window->desk == static_cast<int>(std::lround(m_scroll));
++    if (window->mini != nullptr && window->miniImage != nullptr) {
++      const bool outlined = address == aim.window && window->desk != m_current;
++      const float edge = outlined && zoom < 0 ? 3.0F : 0.0F;
++      const Rect& mini = window->miniRect;
++      window->mini->setPosition(mini.x - edge, mini.y - edge);
++      window->mini->setSize(mini.w + 2.0F * edge, mini.h + 2.0F * edge);
++      window->mini->setBorder(colorSpecFromRole(ColorRole::Primary), edge);
++      window->mini->setRadius(3.0F + edge);
++    }
+     if (!window->hidden && !pageVisible(static_cast<std::size_t>(window->desk))) {
+       continue;
+     }
+@@ -1659,22 +1889,30 @@ void WorkspaceOverview::place() {
+     const Rect rect = shownRect(*window);
+     window->root->setPosition(rect.x, rect.y);
+     window->root->setSize(rect.w, rect.h);
+-    window->root->setZIndex(dragged || address == m_chosen ? 1 : 0);
+-    const bool lit = address == m_selected || address == m_chosen;
+-    window->root->setOpacity(dragged ? 0.9F : window->hidden && !lit ? kHiddenOpacity : 1.0F);
++    const bool selected = address == aim.window && !m_dragging;
++    window->root->setZIndex(dragged || address == m_chosen || (m_aimed && selected) ? 1 : 0);
++    window->root->setOpacity(
++        dragged                                                  ? 0.9F
++            : window->hidden && !selected && address != m_chosen ? kHiddenOpacity
++                                                                 : 1.0F
++    );
+     const float radius = window->hidden ? 8.0F : mix(20.0F, 12.0F, p);
+     window->back->setSize(rect.w, rect.h);
+     window->back->setRadius(radius);
+     window->back->setVisible(!window->bound.valid());
+     window->image->setSize(rect.w, rect.h);
+     window->image->setRadius(radius);
+-    const bool selected = address == m_selected && !m_dragging && m_phase != Phase::Closing;
++    const float edge = selected ? 6.0F : 3.0F;
+     window->frame->setVisible(selected || dragged);
+-    window->frame->setPosition(-4.0F, -4.0F);
+-    window->frame->setSize(rect.w + 8.0F, rect.h + 8.0F);
+-    window->frame->setRadius(radius + 4.0F);
+-    window->frame->setBorder(colorSpecFromRole(ColorRole::Primary), 3.0F);
+-    window->frame->setOpacity(detail);
++    window->frame->setPosition(-edge - 1.0F, -edge - 1.0F);
++    window->frame->setSize(rect.w + 2.0F * edge + 2.0F, rect.h + 2.0F * edge + 2.0F);
++    window->frame->setRadius(radius + edge + 1.0F);
++    window->frame->setBorder(colorSpecFromRole(ColorRole::Primary), edge);
++    window->frame->setOpacity(m_aimed && selected ? fade : detail);
++    window->captionBack->setFill(
++        selected ? colorSpecFromRole(ColorRole::Primary) : scaleAlpha(colorSpecFromRole(ColorRole::Surface), 0.85F)
++    );
++    window->label->setColor(colorSpecFromRole(selected ? ColorRole::OnPrimary : ColorRole::OnSurface));
+     window->caption->setVisible(!dragged && detail > 0.0F);
+     window->caption->setOpacity(detail);
+     window->caption->setPosition(std::round((rect.w - window->captionWidth) * 0.5F), rect.h + 8.0F);
+@@ -1766,6 +2004,7 @@ void WorkspaceOverview::select(const std::string& address) {
+ }
+ 
+ void WorkspaceOverview::moveSelection(int dx, int dy) {
++  m_byKeys = true;
+   const auto it = m_windows.find(m_selected);
+   const auto reachable = [this](const Window& window) { return window.desk == m_current || window.hidden; };
+   if (it == m_windows.end() || !reachable(*it->second)) {
+@@ -1884,6 +2123,9 @@ bool WorkspaceOverview::onPointerEvent(const PointerEvent& event) {
+     m_px = static_cast<float>(event.sx);
+     m_py = static_cast<float>(event.sy);
+     updateCursor();
++    if (lit() != m_drawnLit) {
++      redraw();
++    }
+     return true;
+   }
+   if (!ours && !m_pointerInside) {
+@@ -1899,6 +2141,9 @@ bool WorkspaceOverview::onPointerEvent(const PointerEvent& event) {
+ 
+   if (event.type == PointerEvent::Type::Motion) {
+     m_pointerInside = true;
++    if (std::hypot(static_cast<float>(event.sx) - m_px, static_cast<float>(event.sy) - m_py) > 1.0F) {
++      m_byKeys = false;
++    }
+     m_px = static_cast<float>(event.sx);
+     m_py = static_cast<float>(event.sy);
+     if (!m_pressed.empty() && !m_pressedClose && !m_dragging) {
+@@ -1912,7 +2157,7 @@ bool WorkspaceOverview::onPointerEvent(const PointerEvent& event) {
+       }
+     }
+     updateCursor();
+-    if (m_dragging || deskAt(m_px, m_py) >= 0 || m_py < deskRect(0).y + deskRect(0).h + kDeskLabel + 20.0F) {
++    if (m_dragging || lit() != m_drawnLit) {
+       redraw();
+     }
+     return true;
+@@ -2007,11 +2252,8 @@ bool WorkspaceOverview::onKeyboardEvent(const KeyboardEvent& event) {
+       close();
+     }
+   } else if (matches(KeybindAction::Validate)) {
+-    if (!m_selected.empty()) {
+-      activate(m_selected);
+-    } else {
+-      close();
+-    }
++    endDrag(false);
++    follow(lit());
+   } else if (matches(KeybindAction::Left)) {
+     moveSelection(-1, 0);
+   } else if (matches(KeybindAction::Right)) {
+diff --git a/src/shell/overview/workspace_overview.h b/src/shell/overview/workspace_overview.h
+index f44f375..17266da 100644
+--- a/src/shell/overview/workspace_overview.h
++++ b/src/shell/overview/workspace_overview.h
+@@ -69,6 +69,12 @@ private:
+     float h = 0.0F;
+     [[nodiscard]] bool contains(float px, float py) const { return px >= x && py >= y && px < x + w && py < y + h; }
+   };
++  // What opens: a window, a workspace (index), or a window of that workspace. Nothing: the overview just closes.
++  struct Aim {
++    std::string window;
++    int desk = -1;
++    bool operator==(const Aim&) const = default;
++  };
+   class Events;
+   struct Window;
+   struct Desk;
+@@ -86,6 +92,12 @@ private:
+   void slideTo(int index);
+   void switchWorkspace(int index);
+   void activate(const std::string& address);
++  void follow(const Aim& aim);
++  [[nodiscard]] Aim pointed();
++  [[nodiscard]] Aim lit();
++  [[nodiscard]] int zoomDesk() const;
++  [[nodiscard]] bool holdsOpaque() const;
++  [[nodiscard]] Rect landing(const Window& window) const;
+   void focusLater(const std::string& address);
+   static std::string target(const Desk& desk);
+   void moveWindow(const std::string& address, int deskIndex);
+@@ -140,6 +152,14 @@ private:
+   float m_progress = 0.0F;
+   float m_trackBase = 0.0F;
+   bool m_trackUp = true;
++  float m_trackNow = 0.0F;
++  float m_trackPeak = 0.0F; // the furthest down
++  Aim m_aim;                // what was under the pointer when the fingers went down
++  bool m_aimed = false;
++  bool m_byKeys = false; // the arrows choose, until the pointer moves
++  Aim m_drawnLit;
++  int m_zoom = -1;        // the workspace whose picture grows to the whole screen while closing
++  float m_flyBase = 0.0F; // progress at which a hidden window came back; the windows go straight home from there
+   bool m_sliding = false;
+   float m_slideBase = 0.0F;
+   float m_scroll = 0.0F;

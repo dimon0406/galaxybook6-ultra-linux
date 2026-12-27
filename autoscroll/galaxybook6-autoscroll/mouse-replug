@@ -1,0 +1,19 @@
+#!/bin/sh
+# galaxybook6-autoscroll: mouse-replug, announce the mice and the touchpad again, as if they had been unplugged and plugged in.
+# In reply Hyprland releases every button it thought was held. The devices, USB power and settings are not touched.
+# Started by input-reset through pkexec: no password, only for the session at this computer. Takes no arguments.
+PATH=/usr/bin
+set -- 
+for n in /sys/class/input/event*; do
+    p=$(udevadm info -q property -p "$n") || continue
+    case $p in *ID_INPUT_KEYBOARD=1*) continue ;; esac
+    case $p in *ID_INPUT_MOUSE=1*|*ID_INPUT_TOUCHPAD=1*) ;; *) continue ;; esac
+    case $(readlink -f "$n") in */devices/virtual/*) continue ;; esac
+    set -- "$@" "$n"
+done
+[ $# -gt 0 ] || exit 0
+back() { udevadm trigger --settle --action=add "$@"; }
+trap 'back "$@"; exit 1' HUP INT TERM
+udevadm trigger --settle --action=remove "$@"
+sleep .2
+back "$@"

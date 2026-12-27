@@ -1,0 +1,38 @@
+#!/usr/bin/python3 -I
+"""Makes the sources of the hyprcursor themes "gb6-autoscroll-<direction>": a direction arrow or a dot (dead zone).
+Every cursor shape (default, pointer, text...) is replaced by the same picture. Argument: folder for the sources."""
+import os, sys
+SH = ("default arrow top_left_arrow pointer hand1 hand2 text xterm ibeam vertical-text crosshair cross move all-scroll "
+      "grab grabbing dnd-move dnd-copy dnd-link copy alias no-drop not-allowed context-menu help question_arrow progress "
+      "watch wait cell col-resize row-resize ew-resize ns-resize nesw-resize nwse-resize n-resize s-resize e-resize "
+      "w-resize ne-resize nw-resize se-resize sw-resize sb_h_double_arrow sb_v_double_arrow size_hor size_ver size_bdiag "
+      "size_fdiag fleur zoom-in zoom-out left_side right_side top_side bottom_side top_left_corner top_right_corner "
+      "bottom_left_corner bottom_right_corner pointing_hand openhand closedhand split_h split_v").split()
+DIRS = {'c': None, 'n': -90, 'ne': -45, 'e': 0, 'se': 45, 's': 90, 'sw': 135, 'w': 180, 'nw': -135}
+
+
+def svg(ang):
+    parts = ['<circle cx="32" cy="32" r="6" fill="#ffffff" stroke="#000000" stroke-width="2.5"/>']
+    if ang is None:        # dead zone: a dot and four small arrows
+        for a in (0, 90, 180, 270):
+            parts.append(f'<g transform="rotate({a} 32 32)"><path d="M32 6 L40 16 L24 16 Z" fill="#ffffff" '
+                         'stroke="#000000" stroke-width="2" stroke-linejoin="round"/></g>')
+    else:                  # direction: a dot in the centre (where the wheel was pressed) and an arrow away from it
+        parts.append(f'<g transform="rotate({ang + 90} 32 32)"><path d="M32 2 L46 20 L37 20 L37 26 L27 26 L27 20 '
+                     'L18 20 Z" fill="#ffffff" stroke="#000000" stroke-width="2.5" stroke-linejoin="round"/></g>')
+    return ('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">'
+            + ''.join(parts) + '</svg>')
+
+
+out = sys.argv[1]
+for d, ang in DIRS.items():
+    root = os.path.join(out, f'gb6-autoscroll-{d}')
+    os.makedirs(os.path.join(root, 'hyprcursors', 'left_ptr'), exist_ok=True)
+    with open(os.path.join(root, 'manifest.hl'), 'w') as f:
+        f.write(f'name = gb6-autoscroll-{d}\ndescription = Galaxy Book autoscroll cursor ({d})\nversion = 1.0\n'
+                'cursors_directory = hyprcursors\n')
+    with open(os.path.join(root, 'hyprcursors', 'left_ptr', 'arrow.svg'), 'w') as f:
+        f.write(svg(ang))
+    with open(os.path.join(root, 'hyprcursors', 'left_ptr', 'meta.hl'), 'w') as f:
+        f.write('resize_algorithm = bilinear\nhotspot_x = 0.5\nhotspot_y = 0.5\n'
+                + ''.join(f'define_override = {s}\n' for s in SH) + 'define_size = 0, arrow.svg\n')

@@ -1,0 +1,26 @@
+# Noctalia with patches
+
+Replaces the package `noctalia` 5.8.0 with the same version plus the patches below. All of them are for
+[noctalia-dev/noctalia](https://github.com/noctalia-dev/noctalia) and under its MIT license.
+
+```sh
+./install.sh        # 10-15 minutes of building
+./uninstall.sh      # the original package again
+./rebuild.sh        # after a new Noctalia release: moves the patches and builds
+```
+
+While the patched package is installed, updates of the package `noctalia` do not replace it.
+
+| Patch | What it does |
+|---|---|
+| 0001, 0002, 0004 | dock: dragging starts at once and is smooth, no flicker when pinned programs change; other programs can see Do Not Disturb |
+| 0003 | a closed player leaves the media tab |
+| 0005 | software brightness for external monitors without DDC |
+| 0006, 0010, 0012, 0013 | control center tab **Commands**: a list of your Hyprland shortcuts with search, and your own buttons from `~/.config/noctalia/galaxybook6-actions.conf` |
+| 0007, 0016 | lock screen: with the lid closed only the password, the finger again when it opens |
+| 0008, 0009 | a switch "Reopen programs" for a helper that is not part of this repository; without it the switch is hidden |
+| 0011 | nested tray menus open next to their row |
+| 0014, 0015 | shows who keeps the session awake; the window of the Claude app alone does not |
+| 0017 | power button and lid: locks at once, without the animation |
+| 0018, 0019, 0020 | workspace overview with live windows and a strip of hidden ones, follows 3 fingers (needs [hyprland](../hyprland)) |
+| 0021 | one command that closes every overlay |

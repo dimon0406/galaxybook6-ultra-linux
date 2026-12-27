@@ -1,0 +1,19 @@
+[Unit]
+Description=Galaxy Book: autoscroll indicator (layer-shell overlay, Plasma and Hyprland)
+PartOf=galaxybook6-autoscroll.service
+After=graphical-session.target
+StartLimitIntervalSec=300
+StartLimitBurst=40
+
+[Service]
+Type=simple
+# gtk4-layer-shell has to be loaded before libwayland (the library asks for it in Python)
+Environment=LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so
+ExecStart=/usr/lib/galaxybook6-autoscroll/overlay
+# crashed with an arrow instead of the cursor (Hyprland): bring the user's theme back
+ExecStopPost=/usr/lib/galaxybook6-autoscroll/overlay --restore-cursor
+# no WAYLAND_DISPLAY before the graphical session: try again in 3 s
+Restart=on-failure
+RestartSec=3
+Nice=5
+MemoryMax=160M

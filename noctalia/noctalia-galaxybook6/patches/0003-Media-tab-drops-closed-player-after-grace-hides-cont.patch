@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:46:53 +0300
+Subject: [PATCH] Media tab drops closed player after grace, hides controls
+ when nothing plays
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/shell/control_center/tabs/media_tab.cpp | 29 +++++++++++++++++++--
+ src/shell/control_center/tabs/media_tab.h   |  1 +
+ 2 files changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/src/shell/control_center/tabs/media_tab.cpp b/src/shell/control_center/tabs/media_tab.cpp
+index 0b66900..7cbf95a 100644
+--- a/src/shell/control_center/tabs/media_tab.cpp
++++ b/src/shell/control_center/tabs/media_tab.cpp
+@@ -804,9 +804,20 @@ void MediaTab::refresh(Renderer& renderer) {
+     );
+   }
+ 
++  bool fromGrace = false;
+   if (!active.has_value() && m_lastActiveSnapshot.has_value() && now - m_lastActiveSeenAt <= kNoActivePlayerGrace) {
+     // Keep last player briefly to hide transient MPRIS discovery gaps.
+     active = m_lastActiveSnapshot;
++    fromGrace = true;
++    // galaxybook6: redraw when the grace period ends, or the track of a closed player stays until some other update
++    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(kNoActivePlayerGrace - (now - m_lastActiveSeenAt));
++    m_graceTimer.start(left + std::chrono::milliseconds(50), [this] {
++      if (!m_active) {
++        return;
++      }
++      PanelManager::instance().requestUpdateOnly();
++      PanelManager::instance().requestRedraw();
++    });
+   }
+ 
+   if (m_playerMenuButton != nullptr) {
+@@ -857,8 +868,16 @@ void MediaTab::refresh(Renderer& renderer) {
+ 
+   if (active.has_value()) {
+     const auto& player = *active;
+-    m_lastActiveSnapshot = player;
+-    m_lastActiveSeenAt = now;
++    if (!fromGrace) { // galaxybook6: a snapshot from the grace period does not extend itself
++      m_lastActiveSnapshot = player;
++      m_lastActiveSeenAt = now;
++    }
++    // galaxybook6: buttons and the bar only while there is a player
++    for (Node* n : std::initializer_list<Node*>{m_progressSlider, m_prevButton, m_playPauseButton, m_nextButton, m_repeatButton, m_shuffleButton}) {
++      if (n != nullptr) {
++        n->setVisible(true);
++      }
++    }
+     const std::string trackSignature = std::format(
+         "{}\n{}\n{}\n{}\n{}", player.trackId, player.title, joinArtists(player.artists), player.album, player.sourceUrl
+     );
+@@ -1036,6 +1055,12 @@ void MediaTab::refresh(Renderer& renderer) {
+   m_repeatButton->setGlyph("repeat");
+   m_repeatButton->setVariant(ButtonVariant::Ghost);
+   m_shuffleButton->setVariant(ButtonVariant::Ghost);
++  // galaxybook6: nothing is playing: no buttons and no bar
++  for (Node* n : std::initializer_list<Node*>{m_progressSlider, m_prevButton, m_playPauseButton, m_nextButton, m_repeatButton, m_shuffleButton}) {
++    if (n != nullptr) {
++      n->setVisible(false);
++    }
++  }
+   m_lastBusName.clear();
+   m_lastPlaybackStatus.clear();
+   m_lastLoopStatus.clear();
+diff --git a/src/shell/control_center/tabs/media_tab.h b/src/shell/control_center/tabs/media_tab.h
+index a06bd20..9667e09 100644
+--- a/src/shell/control_center/tabs/media_tab.h
++++ b/src/shell/control_center/tabs/media_tab.h
+@@ -112,4 +112,5 @@ private:
+   std::chrono::steady_clock::time_point m_nextRealtimeUpdateAt;
+   std::chrono::steady_clock::time_point m_lastRealtimeMprisPollAt;
+   Timer m_progressTimer;
++  Timer m_graceTimer; // galaxybook6
+ };

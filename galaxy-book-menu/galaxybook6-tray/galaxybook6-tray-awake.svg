@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 22 22">
+<style id="current-color-scheme" type="text/css">.ColorScheme-Text{color:#dfdfdf}</style>
+<path class="ColorScheme-Text" fill="currentColor" d="M5 4h7v1.500H5.200v7h11.600v-2H18.500V14h-15V5.500A1.500 1.500 0 0 1 5 4zM2 15.500h18v.8a1.700 1.700 0 0 1-1.700 1.700H3.700A1.700 1.700 0 0 1 2 16.300z"/>
+<circle cx="16.500" cy="5.500" r="4.200" fill="#f6b04a"/>
+<path fill="#2b1a05" d="M15.600 3.200h2.200l-1 1.600h1.400l-2.600 3.400.6-2.300h-1.300z"/>
+</svg>

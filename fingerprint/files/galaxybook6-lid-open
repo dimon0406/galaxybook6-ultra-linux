@@ -1,0 +1,12 @@
+#!/bin/sh
+# Galaxy Book: "is the lid open?" for PAM (stands before pam_fprintd in /etc/pam.d/sudo).
+# Exit code 0: certainly open, a finger may be asked for. Any other code or a failure: the finger is skipped and
+# the password is asked at once. This script never lets anybody in by itself.
+PATH=/usr/bin
+found=1
+for f in /proc/acpi/button/lid/*/state; do
+    read -r key state < "$f" || exit 1
+    [ "$state" = open ] || exit 1
+    found=0
+done
+exit $found

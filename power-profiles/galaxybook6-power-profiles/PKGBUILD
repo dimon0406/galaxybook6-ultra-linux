@@ -1,0 +1,37 @@
+# power-profiles-daemon whose profiles set everything on a Galaxy Book6 Ultra: governor, energy preference and the profile of
+# the Samsung firmware. The package power-profiles-daemon stays installed (powerprofilesctl, D-Bus, polkit); only the program
+# that its service starts is another one, so removing this package brings the stock behaviour back.
+pkgname=galaxybook6-power-profiles
+pkgver=0.30
+pkgrel=2
+pkgdesc='Power profiles that also switch the CPU governor and every platform profile handler'
+arch=('x86_64')
+url='https://gitlab.freedesktop.org/upower/power-profiles-daemon'
+license=('GPL-3.0-only')
+depends=('power-profiles-daemon' 'glib2' 'glibc' 'libgcc' 'libgudev' 'polkit' 'upower')
+makedepends=('meson' 'glib2-devel')
+options=('!debug')
+install=galaxybook6-power-profiles.install
+source=("${url}/-/archive/${pkgver}/power-profiles-daemon-${pkgver}.tar.gz"
+        'governor-and-handlers.patch'
+        'galaxybook6-power-profiles.conf')
+sha256sums=('90f2c95024861d9f4062abedd514084939224e7a49edd468f001af7260ec8e6c'
+            '3b13a45893445921abfd09ed01c9dfe202063e0183b0dfc4296b95011a5019bf'
+            '6b2beb3205110697ada35d6534b9219a183c4379e5d468d207fd401347de383d')
+
+prepare() {
+	patch -d "power-profiles-daemon-${pkgver}" -Np1 -i "${srcdir}/governor-and-handlers.patch"
+}
+
+build() {
+	arch-meson "power-profiles-daemon-${pkgver}" build -Dzshcomp= -Dbashcomp=disabled -Dmanpage=disabled -Dtests=false -Dpylint=disabled
+	meson compile -C build
+}
+
+package() {
+	install -Dm755 build/src/power-profiles-daemon -t "${pkgdir}/usr/lib/${pkgname}/"
+	install -Dm644 galaxybook6-power-profiles.conf "${pkgdir}/usr/lib/systemd/system/power-profiles-daemon.service.d/50-galaxybook6.conf"
+	# start at login even if no panel asks for it, so that the stored profile is always applied
+	install -d "${pkgdir}/usr/lib/systemd/system/graphical.target.wants"
+	ln -s ../power-profiles-daemon.service "${pkgdir}/usr/lib/systemd/system/graphical.target.wants/power-profiles-daemon.service"
+}

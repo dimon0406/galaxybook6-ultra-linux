@@ -1,0 +1,13 @@
+#!/bin/bash
+# Galaxy Book: start Noctalia with a guard. If it crashes, start it again; if the screen was locked, bring the lock up again.
+# An ordinary exit (update, pkill, shutdown) ends the guard.
+n=0; t0=$SECONDS
+while :; do
+  noctalia; rc=$?
+  l=$(timeout 3 hyprctl locked 2>/dev/null) || exit 0; case $l in true|false) ;; *) exit 0 ;; esac   # Hyprland is gone
+  sleep .3; pgrep -u "$UID" -x noctalia >/dev/null && { [ "$l" = true ] && /usr/local/lib/galaxybook6/relock shell; exit 0; }   # somebody else started it
+  [ "$l" = false ] && case $rc in 0|1|130|143) exit 0 ;; esac
+  [ $((SECONDS - t0)) -gt 60 ] && { n=0; t0=$SECONDS; }; n=$((n + 1)); [ $n -gt 4 ] && sleep 10
+  logger -t galaxybook6 "Noctalia ended (code $rc, screen locked: $l), starting it again"
+  [ "$l" = true ] && /usr/local/lib/galaxybook6/relock shell &
+done

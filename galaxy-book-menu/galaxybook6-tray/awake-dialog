@@ -1,0 +1,87 @@
+#!/usr/bin/python3 -I
+"""The "Custom time" window of Stay awake: hours and minutes; prints the number of minutes (nothing: cancelled).
+A wlr-layer-shell layer (namespace galaxybook6-dialog), look from galaxybook6-ui."""
+import os, sys
+# By default GTK4 draws with Vulkan and opens every graphics card with its first window, the NVIDIA one too,
+# which then stops sleeping. The GL renderer takes only the card of the screen (Intel).
+os.environ.setdefault('GSK_RENDERER', 'gl')
+import gi
+gi.require_version('Gtk', '4.0')
+gi.require_version('Gdk', '4.0')
+gi.require_version('Gtk4LayerShell', '1.0')
+from gi.repository import Gdk, Gtk, Gtk4LayerShell as LS  # noqa: E402
+sys.path.insert(0, '/usr/lib/galaxybook6-ui')
+import gb6style  # noqa: E402
+
+RU = os.environ.get('LANG', '').startswith('ru')
+
+
+def tr(en, ru):
+    """Text in the system language: LANG is used, not LC_TIME."""
+    return ru if RU else en
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id='org.galaxybook6.AwakeDialog')
+        self.result = ''
+
+    def do_activate(self):
+        gb6style.Theme()
+        w = Gtk.Window(application=self)
+        w.add_css_class('gb6')
+        w.set_title(tr('Stay awake', 'Не спать'))
+        if LS.is_supported():
+            LS.init_for_window(w)
+            LS.set_layer(w, LS.Layer.OVERLAY)
+            LS.set_namespace(w, 'galaxybook6-dialog')
+            LS.set_keyboard_mode(w, LS.KeyboardMode.EXCLUSIVE)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card.add_css_class('gb6-card')
+        card.set_size_request(300, -1)
+        t = Gtk.Label(label=tr('Stay awake', 'Не спать'), xalign=0)
+        t.add_css_class('gb6-title')
+        card.append(t)
+        row = Gtk.Box(spacing=10)
+        self.h = Gtk.SpinButton.new_with_range(0, 72, 1)
+        self.m = Gtk.SpinButton.new_with_range(0, 59, 5)
+        self.h.set_value(1)
+        for sb, txt in ((self.h, tr('h', 'ч')), (self.m, tr('min', 'мин'))):
+            sb.set_hexpand(True)
+            sb.connect('activate', lambda *_: self.ok(w))
+            row.append(sb)
+            lab = Gtk.Label(label=txt)
+            lab.add_css_class('gb6-muted')
+            row.append(lab)
+        card.append(row)
+        hint = Gtk.Label(label=tr('The laptop stays awake for this long, then normal sleep returns.', 'Ноутбук не уснёт это время, потом обычный сон вернётся сам.'), xalign=0, wrap=True)
+        hint.add_css_class('gb6-muted')
+        card.append(hint)
+        btns = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        cancel = Gtk.Button(label=tr('Cancel', 'Отмена'))
+        cancel.connect('clicked', lambda *_: w.close())
+        ok = Gtk.Button(label=tr('Stay awake', 'Не спать'))
+        ok.add_css_class('gb6-accent')
+        ok.connect('clicked', lambda *_: self.ok(w))
+        btns.append(cancel)
+        btns.append(ok)
+        card.append(btns)
+        w.set_child(card)
+        key = Gtk.EventControllerKey()
+        key.connect('key-pressed', lambda c, kv, kc, st: (w.close(), True)[1] if kv == Gdk.KEY_Escape else False)
+        w.add_controller(key)
+        w.set_default_widget(ok)
+        w.present()
+        self.h.grab_focus()
+
+    def ok(self, w):
+        mins = int(self.h.get_value()) * 60 + int(self.m.get_value())
+        if mins > 0:
+            self.result = str(mins)
+        w.close()
+
+
+if __name__ == '__main__':
+    a = App()
+    a.run([])
+    print(a.result)

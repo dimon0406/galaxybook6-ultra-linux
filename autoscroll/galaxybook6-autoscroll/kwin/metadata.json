@@ -1,0 +1,12 @@
+{
+    "KPlugin": {
+        "Id": "galaxybook6-gamewatch",
+        "Name": "Galaxy Book game watch",
+        "Description": "Reports the PID of the focused window to galaxybook6-autoscroll-games (pause autoscroll in games)",
+        "License": "MIT",
+        "Version": "1.0"
+    },
+    "KPackageStructure": "KWin/Script",
+    "X-Plasma-API": "javascript",
+    "X-Plasma-MainScript": "code/main.js"
+}

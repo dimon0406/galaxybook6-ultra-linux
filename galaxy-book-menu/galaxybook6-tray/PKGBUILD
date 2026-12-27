@@ -1,0 +1,24 @@
+# Tray menu for Samsung Galaxy Book6 settings (Plasma, Hyprland or Mango with Noctalia).
+pkgname=galaxybook6-tray
+pkgver=1.22
+pkgrel=1
+pkgdesc="Tray menu for Samsung Galaxy Book6 settings (VRR, profile, keyboard light, charge limit, camera, RTX status)"
+arch=(any)
+license=(MIT)
+depends=(python mesa vulkan-intel python-gobject polkit upower power-profiles-daemon hicolor-icon-theme galaxybook6-ui gtk4-layer-shell)
+optdepends=('iio-sensor-proxy: keyboard light by ambient light sensor'
+            'wlr-randr: VRR switch in Mango' 'kscreen: VRR switch in Plasma' 'galaxybook6-vcam: virtual camera')
+source=(galaxybook6-tray igpu-run helper org.galaxybook6.tray.policy galaxybook6-tray.svg galaxybook6-tray.desktop galaxybook6-tray-awake.svg awake-dialog vrr.lua)
+sha256sums=(SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP)
+package() {
+  install -Dm755 galaxybook6-tray "$pkgdir/usr/bin/galaxybook6-tray"
+  install -Dm755 igpu-run "$pkgdir/usr/bin/igpu-run"
+  install -Dm755 helper "$pkgdir/usr/lib/galaxybook6-tray/helper"
+  install -Dm644 org.galaxybook6.tray.policy "$pkgdir/usr/share/polkit-1/actions/org.galaxybook6.tray.policy"
+  install -Dm644 galaxybook6-tray.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/galaxybook6-tray.svg"
+  install -Dm644 galaxybook6-tray-awake.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/galaxybook6-tray-awake.svg"
+  install -Dm644 vrr.lua "$pkgdir/usr/share/galaxybook6-tray/vrr.lua"
+  install -Dm755 awake-dialog "$pkgdir/usr/lib/galaxybook6-tray/awake-dialog"
+  install -Dm644 galaxybook6-tray.desktop "$pkgdir/usr/share/applications/galaxybook6-tray.desktop"
+  install -Dm644 galaxybook6-tray.desktop "$pkgdir/etc/xdg/autostart/galaxybook6-tray.desktop"
+}

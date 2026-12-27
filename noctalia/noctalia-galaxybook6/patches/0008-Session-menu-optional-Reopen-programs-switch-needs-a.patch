@@ -1,0 +1,378 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:18:43 +0300
+Subject: [PATCH] Session menu: optional Reopen programs switch (needs a
+ helper), quiet notification-dnd-set
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ assets/translations/en.json                 |  1 +
+ assets/translations/ru.json                 |  1 +
+ src/app/application_ipc.cpp                 |  8 ++-
+ src/cli/schema_msg.h                        |  5 +-
+ src/shell/session/session_action_runner.cpp | 44 ++++++++++---
+ src/shell/session/session_panel.cpp         | 48 ++++++++++++++-
+ src/shell/session/session_panel.h           |  3 +
+ src/shell/session/session_reopen.h          | 68 +++++++++++++++++++++
+ 8 files changed, 161 insertions(+), 17 deletions(-)
+ create mode 100644 src/shell/session/session_reopen.h
+
+diff --git a/assets/translations/en.json b/assets/translations/en.json
+index 8a9bace..7a4d8fe 100644
+--- a/assets/translations/en.json
++++ b/assets/translations/en.json
+@@ -1165,6 +1165,7 @@
+     }
+   },
+   "session": {
++    "reopen-programs": "Reopen programs",
+     "actions": {
+       "custom": "Custom",
+       "lock": "Lock",
+diff --git a/assets/translations/ru.json b/assets/translations/ru.json
+index 0a1e2b0..a7bb779 100644
+--- a/assets/translations/ru.json
++++ b/assets/translations/ru.json
+@@ -1164,6 +1164,7 @@
+     }
+   },
+   "session": {
++    "reopen-programs": "Открыть программы заново",
+     "actions": {
+       "custom": "Пользовательское",
+       "lock": "Заблокировать",
+diff --git a/src/app/application_ipc.cpp b/src/app/application_ipc.cpp
+index 518362f..901806d 100644
+--- a/src/app/application_ipc.cpp
++++ b/src/app/application_ipc.cpp
+@@ -127,9 +127,9 @@ void Application::initIpc() {
+         }
+         const std::string& value = parts[0];
+         std::optional<bool> nextState;
+-        if (value == "on" || value == "true" || value == "1") {
++        if (value == "on" || value == "true" || value == "1" || value == "quiet-on") {
+           nextState = true;
+-        } else if (value == "off" || value == "false" || value == "0") {
++        } else if (value == "off" || value == "false" || value == "0" || value == "quiet-off") {
+           nextState = false;
+         } else {
+           return "error: invalid value (use on/off, true/false, 1/0)\n";
+@@ -140,7 +140,9 @@ void Application::initIpc() {
+           return "ok\n";
+         }
+         applyNotificationDnd(*nextState);
+-        m_osdOverlay.show(dndOsdContent(*nextState));
++        if (!value.starts_with("quiet-")) { // galaxybook6: a screenshot tool hides notifications without a label in the picture
++          m_osdOverlay.show(dndOsdContent(*nextState));
++        }
+         return "ok\n";
+       }
+   );
+diff --git a/src/cli/schema_msg.h b/src/cli/schema_msg.h
+index ed4c15f..ac39189 100644
+--- a/src/cli/schema_msg.h
++++ b/src/cli/schema_msg.h
+@@ -73,8 +73,9 @@ namespace noctalia::cli {
+       "next",        "previous",        "toggle",    "play",        "pause",     "stop",
+       "next-player", "previous-player", "volume-up", "volume-down", "volume-set"
+   };
+-  inline constexpr std::array<std::string_view, 6> kMsgNotificationDndSetStateChoices{"on",    "off", "true",
+-                                                                                      "false", "1",   "0"};
++  inline constexpr std::array<std::string_view, 8> kMsgNotificationDndSetStateChoices{
++      "on", "off", "true", "false", "1", "0", "quiet-on", "quiet-off" // galaxybook6: quiet-*: no on-screen label
++  };
+   inline constexpr std::array<std::string_view, 2> kMsgPowerCycleDirectionChoices{"next", "prev"};
+   inline constexpr std::array<std::string_view, 7> kMsgSessionActionChoices{"lock",    "suspend", "lock-and-suspend",
+                                                                             "logout",  "reboot",  "reboot-uefi",
+diff --git a/src/shell/session/session_action_runner.cpp b/src/shell/session/session_action_runner.cpp
+index 02c7d7a..30d341e 100644
+--- a/src/shell/session/session_action_runner.cpp
++++ b/src/shell/session/session_action_runner.cpp
+@@ -6,6 +6,7 @@
+ #include "i18n/i18n.h"
+ #include "notification/notifications.h"
+ #include "shell/lockscreen/lock_screen.h"
++#include "shell/session/session_reopen.h"
+ #include "system/process.h"
+ #include "util/string_utils.h"
+ 
+@@ -208,8 +209,26 @@ namespace {
+     return true;
+   }
+ 
+-  void runPowerAction(std::function<bool()> hook, std::function<bool()> action, std::string_view actionName) {
+-    std::thread([hook = std::move(hook), action = std::move(action), actionName = std::string(actionName)] mutable {
++  bool leavesSession(std::string_view actionName) {
++    return actionName == "logout" || actionName == "reboot" || actionName == "reboot_uefi" || actionName == "shutdown";
++  }
++
++  // galaxybook6: Reopen programs: before the hooks and the action itself.
++  bool reopenAllowsExit(const std::string& actionName, bool locked) {
++    if (!leavesSession(actionName) || session_reopen::prepareExit(actionName, locked)) {
++      return true;
++    }
++    kLog.info("{}: cancelled while closing programs", actionName);
++    return false;
++  }
++
++  void
++  runPowerAction(std::function<bool()> hook, std::function<bool()> action, std::string_view actionName, bool locked) {
++    std::thread([hook = std::move(hook), action = std::move(action), actionName = std::string(actionName),
++                 locked] mutable {
++      if (!reopenAllowsExit(actionName, locked)) {
++        return;
++      }
+       // A failing hook (e.g. killing an app that isn't running) must not block the action.
+       if (hook && !hook()) {
+         kLog.warn("{}: a configured hook failed, continuing", actionName);
+@@ -220,8 +239,12 @@ namespace {
+     }).detach();
+   }
+ 
+-  void runShellCommand(std::function<bool()> hook, std::string command, std::string_view actionName) {
+-    std::thread([hook = std::move(hook), command = std::move(command), actionName = std::string(actionName)] mutable {
++  void runShellCommand(std::function<bool()> hook, std::string command, std::string_view actionName, bool locked) {
++    std::thread([hook = std::move(hook), command = std::move(command), actionName = std::string(actionName),
++                 locked] mutable {
++      if (!reopenAllowsExit(actionName, locked)) {
++        return;
++      }
+       if (hook && !hook()) {
+         kLog.warn("{}: a configured hook failed, continuing", actionName);
+       }
+@@ -250,8 +273,9 @@ void SessionActionRunner::setPowerConfig(const ShellSessionConfig::ShellSessionP
+ }
+ 
+ void SessionActionRunner::invoke(const SessionPanelActionConfig& cfg) const {
++  const bool locked = m_lockScreen.isActive();
+   if (cfg.command.has_value() && !StringUtils::trim(*cfg.command).empty()) {
+-    runShellCommand(hookFor(cfg.action), StringUtils::trim(*cfg.command), cfg.action);
++    runShellCommand(hookFor(cfg.action), StringUtils::trim(*cfg.command), cfg.action, locked);
+     return;
+   }
+ 
+@@ -261,11 +285,11 @@ void SessionActionRunner::invoke(const SessionPanelActionConfig& cfg) const {
+   }
+ 
+   if (cfg.action == "logout") {
+-    runPowerAction(m_hooks.onLogout, [platform = &m_platform] { return platform->requestSessionExit(); }, "logout");
++    runPowerAction(m_hooks.onLogout, [platform = &m_platform] { return platform->requestSessionExit(); }, "logout", locked);
+     return;
+   }
+   if (cfg.action == "suspend") {
+-    runPowerAction({}, [this] { return requestSuspendDetached(); }, "suspend");
++    runPowerAction({}, [this] { return requestSuspendDetached(); }, "suspend", locked);
+     return;
+   }
+   if (cfg.action == "lock_and_suspend") {
+@@ -275,7 +299,7 @@ void SessionActionRunner::invoke(const SessionPanelActionConfig& cfg) const {
+     return;
+   }
+   if (cfg.action == "reboot") {
+-    runPowerAction(m_hooks.onReboot, [this] { return requestRebootDetached(); }, "reboot");
++    runPowerAction(m_hooks.onReboot, [this] { return requestRebootDetached(); }, "reboot", locked);
+     return;
+   }
+   if (cfg.action == "reboot_uefi") {
+@@ -284,11 +308,11 @@ void SessionActionRunner::invoke(const SessionPanelActionConfig& cfg) const {
+       kLog.error("reboot_uefi: requires systemd and a UEFI boot");
+       return;
+     }
+-    runPowerAction(m_hooks.onReboot, [this] { return requestRebootUefiDetached(); }, "reboot_uefi");
++    runPowerAction(m_hooks.onReboot, [this] { return requestRebootUefiDetached(); }, "reboot_uefi", locked);
+     return;
+   }
+   if (cfg.action == "shutdown") {
+-    runPowerAction(m_hooks.onShutdown, [this] { return requestShutdownDetached(); }, "shutdown");
++    runPowerAction(m_hooks.onShutdown, [this] { return requestShutdownDetached(); }, "shutdown", locked);
+     return;
+   }
+   if (cfg.action == "lock") {
+diff --git a/src/shell/session/session_panel.cpp b/src/shell/session/session_panel.cpp
+index 8453426..7b0d99b 100644
+--- a/src/shell/session/session_panel.cpp
++++ b/src/shell/session/session_panel.cpp
+@@ -10,11 +10,14 @@
+ #include "shell/session/countdown_ring.h"
+ #include "shell/session/session_action_meta.h"
+ #include "shell/session/session_action_runner.h"
++#include "shell/session/session_reopen.h"
+ #include "ui/builders.h"
+ #include "ui/controls/box.h"
+ #include "ui/controls/button.h"
+ #include "ui/controls/flex.h"
+ #include "ui/controls/grid_view.h"
++#include "ui/controls/label.h"
++#include "ui/controls/toggle.h"
+ #include "ui/palette.h"
+ #include "ui/style.h"
+ #include "util/string_utils.h"
+@@ -97,6 +100,7 @@ float SessionPanel::preferredHeight() const {
+   const float gap = Style::spaceMd;
+   const float h = kActionButtonMinHeight * static_cast<float>(rows)
+       + gap * static_cast<float>(rows > 1 ? rows - 1 : 0)
++      + (session_reopen::available() ? gap + kReopenRowHeight : 0.0F)
+       + Style::panelPadding * 2.0F;
+   return std::ceil(scaled(h));
+ }
+@@ -165,7 +169,37 @@ void SessionPanel::create() {
+     }
+   }
+ 
+-  setRoot(std::move(rootLayout));
++  m_reopenColumn = nullptr;
++  m_reopenRow = nullptr;
++  if (session_reopen::available()) {
++    auto column = ui::column({.out = &m_reopenColumn, .align = FlexAlign::Stretch, .gap = Style::spaceMd * scale});
++    column->addChild(std::move(rootLayout));
++    column->addChild(
++        ui::row(
++            {.out = &m_reopenRow,
++             .align = FlexAlign::Center,
++             .gap = Style::spaceMd * scale,
++             .paddingH = Style::spaceSm * scale,
++             .minHeight = kReopenRowHeight * scale,
++             .maxHeight = kReopenRowHeight * scale},
++            ui::label({
++                .text = i18n::tr("session.reopen-programs"),
++                .fontSize = Style::fontSizeBody * scale,
++                .color = colorSpecFromRole(ColorRole::OnSurface),
++                .flexGrow = 1.0F,
++            }),
++            ui::toggle({
++                .checkedImmediate = session_reopen::enabled(),
++                .toggleSize = ToggleSize::Medium,
++                .scale = scale,
++                .onChange = [](bool checked) { session_reopen::setEnabled(checked); },
++            })
++        )
++    );
++    setRoot(std::move(column));
++  } else {
++    setRoot(std::move(rootLayout));
++  }
+ 
+   if (m_animations != nullptr) {
+     root()->setAnimationManager(m_animations);
+@@ -591,7 +625,15 @@ void SessionPanel::doLayout(Renderer& renderer, float width, float height) {
+     return;
+   }
+ 
+-  m_rootLayout->setSize(width, height);
++  if (m_reopenColumn != nullptr) {
++    const float gridHeight = std::max(0.0F, height - scaled(kReopenRowHeight + Style::spaceMd));
++    m_rootLayout->setSize(width, gridHeight);
++    m_reopenRow->setSize(width, scaled(kReopenRowHeight));
++    m_reopenColumn->setSize(width, height);
++    m_reopenColumn->layout(renderer);
++  } else {
++    m_rootLayout->setSize(width, height);
++  }
+   m_rootLayout->layout(renderer);
+ 
+   for (Button* button : m_visibleButtons) {
+@@ -608,6 +650,8 @@ void SessionPanel::onClose() {
+   m_pendingCountdown.reset();
+   m_selectedIndex.reset();
+   m_rootLayout = nullptr;
++  m_reopenColumn = nullptr;
++  m_reopenRow = nullptr;
+   m_visibleEntries.clear();
+   m_visibleButtons.clear();
+   m_countdownOverlays.clear();
+diff --git a/src/shell/session/session_panel.h b/src/shell/session/session_panel.h
+index 23f1f9a..fc58de9 100644
+--- a/src/shell/session/session_panel.h
++++ b/src/shell/session/session_panel.h
+@@ -52,6 +52,7 @@ private:
+   static constexpr float kActionButtonMinHeight = 112.0F;
+   static constexpr float kButtonMinWidth = 152.0F;
+   static constexpr std::size_t kMaxColumns = 5;
++  static constexpr float kReopenRowHeight = 32.0F;
+ 
+   void doLayout(Renderer& renderer, float width, float height) override;
+   void doUpdate(Renderer& renderer) override;
+@@ -74,6 +75,8 @@ private:
+   std::size_t visibleRowCount() const;
+ 
+   GridView* m_rootLayout = nullptr;
++  Flex* m_reopenColumn = nullptr; // galaxybook6: the grid and the Reopen programs row
++  Flex* m_reopenRow = nullptr;
+   std::vector<SessionPanelActionConfig> m_visibleEntries;
+   std::vector<Button*> m_visibleButtons;
+   std::vector<ActionCountdownOverlay> m_countdownOverlays;
+diff --git a/src/shell/session/session_reopen.h b/src/shell/session/session_reopen.h
+new file mode 100644
+index 0000000..462a430
+--- /dev/null
++++ b/src/shell/session/session_reopen.h
+@@ -0,0 +1,68 @@
++#pragma once
++
++// galaxybook6: Reopen programs. The programs are remembered, closed and opened by an optional helper,
++// ~/.local/share/galaxybook6-session/galaxybook6-session (not part of this repository); here are the switch and the call before leaving.
++// Without the helper, or outside Hyprland, nothing changes.
++
++#include "compositors/compositor_detect.h"
++#include "system/process.h"
++
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <string>
++#include <string_view>
++#include <system_error>
++#include <unistd.h>
++#include <vector>
++
++namespace session_reopen {
++
++  inline std::filesystem::path homePath(std::string_view relative) {
++    const char* home = std::getenv("HOME");
++    return home != nullptr && home[0] != '\0' ? std::filesystem::path(home) / relative : std::filesystem::path{};
++  }
++
++  inline std::filesystem::path helper() {
++    return homePath(".local/share/galaxybook6-session/galaxybook6-session");
++  }
++
++  // The file exists = the switch is on (the choice survives a reboot).
++  inline std::filesystem::path marker() { return homePath(".config/galaxybook6-session/enabled"); }
++
++  inline bool available() {
++    return compositors::detect() == compositors::CompositorKind::Hyprland
++        && !helper().empty()
++        && ::access(helper().c_str(), X_OK) == 0;
++  }
++
++  inline bool enabled() {
++    std::error_code ec;
++    return std::filesystem::exists(marker(), ec);
++  }
++
++  inline void setEnabled(bool on) {
++    std::error_code ec;
++    if (on) {
++      std::filesystem::create_directories(marker().parent_path(), ec);
++      std::ofstream(marker()).flush();
++    } else {
++      std::filesystem::remove(marker(), ec);
++    }
++  }
++
++  // Worker thread: remember the programs and close them. The helper waits until the user answers
++  // programs that ask about unsaved work. false = leaving was cancelled.
++  inline bool prepareExit(std::string_view action, bool locked) {
++    if (!available() || !enabled()) {
++      return true;
++    }
++    std::vector<std::string> args{helper().string(), "leave", std::string(action)};
++    if (locked) {
++      args.emplace_back("--locked");
++    }
++    // 75 (EX_TEMPFAIL): cancelled by the user; a failure of the helper itself does not stop leaving.
++    return process::runSync(args).exitCode != 75;
++  }
++
++} // namespace session_reopen

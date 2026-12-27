@@ -1,0 +1,28 @@
+[Unit]
+Description=Galaxy Book virtual camera (on-demand relay -> v4l2loopback)
+Documentation=file:///usr/share/doc/galaxybook6-vcam/README
+After=pipewire.service wireplumber.service
+Wants=wireplumber.service
+ConditionPathExists=/sys/module/v4l2loopback
+
+[Service]
+Type=simple
+# v4l2-relayd keeps the loopback device open with a black frame. The real
+# camera is opened only while some app streams from the loopback (V4L2
+# client-usage event) and is released when the last app stops.
+Environment=LIBCAMERA_SOFTISP_MODE=cpu
+# Intel graphics only: GStreamer's GL/VA plugins would otherwise load the NVIDIA driver
+# and could wake the discrete GPU.
+Environment=__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
+Environment=__GLX_VENDOR_LIBRARY_NAME=mesa
+Environment=VK_DRIVER_FILES=/usr/share/vulkan/icd.d/intel_icd.json
+ExecStart=/usr/lib/galaxybook6-vcam/galaxybook6-vcam-relay
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+RestrictRealtime=no
+
+[Install]
+WantedBy=default.target

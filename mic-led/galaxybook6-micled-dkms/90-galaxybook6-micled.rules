@@ -1,0 +1,2 @@
+# galaxybook6-micled: the audio group may switch the Fn+F10 light (platform::micmute), for the service galaxybook6-micled.
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="platform::micmute", RUN+="/usr/bin/chgrp audio /sys%p/brightness", RUN+="/usr/bin/chmod 0664 /sys%p/brightness"

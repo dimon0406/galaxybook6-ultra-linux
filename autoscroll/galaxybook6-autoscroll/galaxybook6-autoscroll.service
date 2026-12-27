@@ -1,0 +1,18 @@
+[Unit]
+Description=Galaxy Book: wheel autoscroll manager (any USB/Bluetooth mouse, pause in games)
+# A user service: starts after login. Wheeltani itself is galaxybook6-autoscroll-engine.service,
+# started and stopped by this manager (no mouse: not running).
+Wants=galaxybook6-autoscroll-overlay.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/lib/galaxybook6-autoscroll/prepare
+ExecStart=/usr/lib/galaxybook6-autoscroll/manager
+ExecStopPost=-/usr/bin/systemctl --user stop galaxybook6-autoscroll-engine.service
+Restart=on-failure
+RestartSec=3
+Nice=5
+MemoryMax=64M
+
+[Install]
+WantedBy=default.target

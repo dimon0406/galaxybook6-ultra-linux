@@ -1,0 +1,27 @@
+#!/bin/bash
+# The Fn+F10 light = "the microphone is off" (the default source of PipeWire).
+# Driven by PipeWire events (pactl subscribe), no polling; writes to the light only on a real change.
+# Without the patched driver (no platform::micmute) it quits quietly: stock driver, no light.
+LED=/sys/class/leds/platform::micmute/brightness
+if [ ! -w "$LED" ]; then
+    echo "no $LED (stock samsung-galaxybook or no permission), LED not used"
+    exit 0
+fi
+last=$(cat "$LED" 2>/dev/null)
+apply() {
+    local v
+    case $(wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>/dev/null) in
+        *MUTED*) v=1 ;;
+        Volume*) v=0 ;;
+        *) return ;;
+    esac
+    [ "$v" = "$last" ] && return
+    if echo "$v" > "$LED"; then last=$v; echo "LED: $v"; fi
+}
+for _ in $(seq 20); do wpctl inspect @DEFAULT_AUDIO_SOURCE@ >/dev/null 2>&1 && break; sleep 1; done
+last=x; apply   # after login always set the real state
+pactl subscribe | while read -r line; do
+    case $line in *" on source "*|*" on server "*) apply ;; esac
+done
+# pactl has ended (pipewire-pulse restarted): leave with an error, systemd starts it again
+exit 1

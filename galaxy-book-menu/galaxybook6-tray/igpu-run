@@ -1,0 +1,9 @@
+#!/bin/sh
+# igpu-run PROGRAM [arguments]: start a program on the built-in Intel graphics only, so that it neither loads the
+# NVIDIA driver nor wakes the card. Affects only that program. The opposite is prime-run.
+[ $# -gt 0 ] || { echo "usage: igpu-run program [arguments]" >&2; exit 2; }
+export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
+export __GLX_VENDOR_LIBRARY_NAME=mesa
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/intel_icd.json
+unset __NV_PRIME_RENDER_OFFLOAD __VK_LAYER_NV_optimus DRI_PRIME
+exec "$@"

@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 19:19:55 +0300
+Subject: [PATCH] ScreenSaver: ListInhibitors, who keeps the session awake
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/dbus/idle/screensaver_service.cpp | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/dbus/idle/screensaver_service.cpp b/src/dbus/idle/screensaver_service.cpp
+index d16fbb0..016a0d0 100644
+--- a/src/dbus/idle/screensaver_service.cpp
++++ b/src/dbus/idle/screensaver_service.cpp
+@@ -150,6 +150,14 @@ void ScreenSaverService::registerScreenSaver() {
+                   .implementedAs([this, objectPtr = object.get()](std::uint32_t cookie) {
+                     onUninhibit(cookie, objectPtr->getCurrentlyProcessedMessage().getSender());
+                   }),
++              // galaxybook6: read-only list for the Galaxy Book menu ("Can go to sleep")
++              sdbus::registerMethod("ListInhibitors").withOutputParamNames("inhibitors").implementedAs([this] {
++                std::vector<sdbus::Struct<std::string, std::string>> list;
++                for (const auto& [app, reason] : inhibitorList()) {
++                  list.emplace_back(app, reason);
++                }
++                return list;
++              }),
+               sdbus::registerSignal("ActiveChanged").withParameters<bool>("active")
+           )
+           .forInterface(kInterface);

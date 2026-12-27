@@ -1,0 +1,15 @@
+#!/bin/sh
+# Galaxy Book (/usr/local/bin/Hyprland): this is what start-hyprland starts. Remove this file = everything as before.
+# An ordinary start is not changed. After a crash start-hyprland asks for --safe-mode (an emergency config without a bar
+# and without a lock). Instead: your ordinary config and an ALWAYS locked screen, Noctalia asks for the password.
+# Three crashes in two minutes: the emergency config is kept (your config may be the cause), but locked as well.
+real=/usr/bin/Hyprland; relock=/usr/local/lib/galaxybook6/relock
+case " $* " in *" --safe-mode "*) ;; *) exec $real "$@" ;; esac
+[ -x $relock ] || exec $real "$@"
+f=${XDG_RUNTIME_DIR:-/tmp}/galaxybook6-crashes; now=$(cut -d. -f1 /proc/uptime); n=1
+[ -r "$f" ] && while read -r t; do [ $((now - t)) -lt 120 ] && n=$((n + 1)); done < "$f"
+echo "$now" >> "$f"
+k=$#; while [ $k -gt 0 ]; do a=$1; shift; k=$((k - 1)); case $a in --safe-mode|--locked) ;; *) set -- "$@" "$a" ;; esac; done
+[ $n -ge 3 ] && set -- "$@" --safe-mode
+logger -t galaxybook6 "Hyprland crashed ($n in two minutes), starting it again locked" 2>/dev/null
+exec $real "$@" --locked-cmd $relock

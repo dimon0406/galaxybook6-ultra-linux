@@ -1,0 +1,33 @@
+# Based on AUR v4l2-relayd 0.2.0-1 (Maintainer: Ayla Ounce), reviewed 2026-12-21.
+# Change vs AUR: no dependency on v4l2loopback-dkms — the CachyOS kernels
+# ship v4l2loopback 0.15 in-tree (signed with the kernel build key).
+pkgname=v4l2-relayd
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Plays GStreamer sources into v4l2loopback devices on demand (Canonical)"
+arch=('x86_64')
+url="https://gitlab.com/vicamo/v4l2-relayd"
+license=('GPL-2.0-only')
+depends=('glib2' 'gstreamer' 'gst-plugins-base-libs' 'gst-plugins-good')
+makedepends=('autoconf' 'automake')
+source=("https://gitlab.com/vicamo/v4l2-relayd/-/archive/upstream/${pkgver}/v4l2-relayd-upstream-${pkgver}.tar.gz")
+sha256sums=('0c063edf18dcc6edcdef46e695128cfc2b2d60964ea8538c7e79a2454310c53d')
+
+build() {
+  cd "${pkgname}-upstream-${pkgver}"
+  ./autogen.sh
+  ./configure --prefix=/usr --sysconfdir=/etc
+  make
+}
+
+check() {
+  cd "${pkgname}-upstream-${pkgver}"
+  make -k check
+}
+
+package() {
+  cd "${pkgname}-upstream-${pkgver}"
+  make DESTDIR="$pkgdir/" install
+  # Module options and units for this machine come from galaxybook6-vcam.
+  rm -rf "$pkgdir/etc/modprobe.d" "$pkgdir/etc/modules-load.d" "$pkgdir/usr/lib/modules-load.d"
+}

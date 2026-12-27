@@ -1,0 +1,28 @@
+#!/bin/sh
+# The privileged part of galaxybook6-fnkey: close or open access to the BUILT-IN camera.
+# Started through pkexec (org.galaxybook6.fnkeys.camera). Does not touch kernel modules.
+# Affects only the IPU7 (0000:00:05.0), the sensor SSLC2000 and the virtual "Galaxy Book Camera", not USB cameras.
+# The rule: /usr/lib/udev/rules.d/71-galaxybook6-camera-block.rules.
+set -eu
+PATH=/usr/bin
+FLAG=/run/galaxybook6-camera-blocked
+mine() {  # sysfs paths of the built-in camera devices
+    for d in /sys/class/video4linux/* /sys/bus/media/devices/*; do
+        [ -e "$d/dev" ] || continue
+        p=$(readlink -f "$d")
+        case $p in
+        */0000:00:05.0/*|*/i2c-SSLC2000:00/*) echo "$d" ;;
+        */virtual/*) [ "$(cat "$d/name" 2>/dev/null)" = "Galaxy Book Camera" ] && echo "$d" ;;
+        esac
+    done
+}
+retrigger() { for d in $(mine); do udevadm trigger -c change "$d"; done; udevadm settle -t 5 || :; }
+case ${1:-} in
+off)
+    touch "$FLAG"; retrigger
+    for d in $(mine); do n=/dev/$(basename "$d"); [ -c "$n" ] || continue; setfacl -b "$n" || :; chmod 000 "$n"; done ;;
+on)
+    rm -f "$FLAG"; retrigger
+    for d in $(mine); do n=/dev/$(basename "$d"); [ -c "$n" ] && chmod 0660 "$n"; done ;;
+*) echo "camera-block on|off" >&2; exit 2 ;;
+esac

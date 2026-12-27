@@ -1,0 +1,14 @@
+[Unit]
+Description=Galaxy Book: Fn+F10 LED follows microphone mute (PipeWire events)
+After=pipewire-pulse.service wireplumber.service
+Wants=pipewire-pulse.service
+
+[Service]
+ExecStart=/usr/bin/galaxybook6-micled
+Restart=on-failure
+RestartSec=3
+Nice=5
+MemoryMax=16M
+
+[Install]
+WantedBy=default.target

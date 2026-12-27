@@ -1,0 +1,251 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 20:56:06 +0300
+Subject: [PATCH] Idle: Claude's window alone does not keep the session awake
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/app/application_ui.cpp | 26 ++++++++++++++
+ src/idle/idle_manager.cpp  | 73 ++++++++++++++++++++++++++++++++++++--
+ src/idle/idle_manager.h    | 15 ++++++++
+ 3 files changed, 111 insertions(+), 3 deletions(-)
+
+diff --git a/src/app/application_ui.cpp b/src/app/application_ui.cpp
+index 55f8ade..18c067c 100644
+--- a/src/app/application_ui.cpp
++++ b/src/app/application_ui.cpp
+@@ -2,6 +2,7 @@
+ #include "application.h"
+ #include "application_internal.h"
+ #include "compositors/compositor_detect.h"
++#include "compositors/hyprland/hyprland_runtime.h"
+ #include "config/config_types.h"
+ #include "core/deferred_call.h"
+ #include "core/log.h"
+@@ -61,6 +62,8 @@
+ 
+ #include <chrono>
+ #include <cstdint>
++#include <cstdlib>
++#include <memory>
+ #include <optional>
+ #include <string_view>
+ #include <thread>
+@@ -895,6 +898,29 @@ void Application::initNotificationAndOsd() {
+         }
+       }
+   );
++  // Claude keeps its window «awake» for minutes after every tool call, whatever its own setting says; alone it must not
++  // stop the session from locking and sleeping. Anything else that inhibits (video, calls, «Stay awake») still does.
++  if (std::getenv("HYPRLAND_INSTANCE_SIGNATURE") != nullptr) {
++    m_idleManager.setIgnoredInhibitorProbe([this, hyprland = std::make_shared<compositors::hyprland::HyprlandRuntime>()] {
++      if (m_idleInhibitor.enabled()) {
++        return false;
++      }
++      const auto clients = hyprland->requestJson("j/clients");
++      if (!clients.has_value() || !clients->is_array()) {
++        return false;
++      }
++      bool ignored = false;
++      for (const auto& client : *clients) {
++        if (client.value("inhibitingIdle", false)) {
++          if (client.value("class", "") != "com.anthropic.Claude") {
++            return false;
++          }
++          ignored = true;
++        }
++      }
++      return ignored;
++    });
++  }
+   m_idleManager.setActionRunner(
+       [this](const IdleBehaviorConfig& /*behavior*/, const IdleActionRequest& action) -> bool {
+         return runIdleAction(action);
+diff --git a/src/idle/idle_manager.cpp b/src/idle/idle_manager.cpp
+index 833a147..0f0488a 100644
+--- a/src/idle/idle_manager.cpp
++++ b/src/idle/idle_manager.cpp
+@@ -37,6 +37,14 @@ namespace {
+       .resumed = &IdleManager::handleHeartbeatResumed,
+   };
+ 
++  const ext_idle_notification_v1_listener kCompositorIdleListener = {
++      .idled = &IdleManager::handleCompositorIdled,
++      .resumed = &IdleManager::handleCompositorResumed,
++  };
++
++  /// Only while nobody touches the computer; long enough after the heartbeat for the other notification to arrive.
++  constexpr auto kInhibitProbeInterval = std::chrono::milliseconds(3000);
++
+   std::uint32_t timeoutSecondsToMilliseconds(double timeoutSeconds) {
+     const double timeoutMs = std::clamp(std::ceil(timeoutSeconds * 1000.0), 1.0, kMaxIdleTimeoutMs);
+     return static_cast<std::uint32_t>(timeoutMs);
+@@ -74,8 +82,38 @@ void IdleManager::notifyLiveIdleChanged() {
+   }
+ }
+ 
++void IdleManager::setIgnoredInhibitorProbe(std::function<bool()> onlyIgnored) {
++  m_onlyIgnoredInhibitors = std::move(onlyIgnored);
++}
++
++ext_idle_notification_v1* IdleManager::createNotification(std::uint32_t timeoutMs) const {
++  if (m_onlyIgnoredInhibitors) {
++    if (auto* notification = m_shellGlobals->createInputIdleNotification(timeoutMs); notification != nullptr) {
++      return notification;
++    }
++  }
++  return m_shellGlobals->createIdleNotification(timeoutMs);
++}
++
++void IdleManager::probeCompositorInhibit() {
++  if (m_compositorNotification == nullptr) {
++    return;
++  }
++  const bool inhibited = !m_compositorIdle && !m_onlyIgnoredInhibitors();
++  if (inhibited == m_compositorInhibited) {
++    return;
++  }
++  m_compositorInhibited = inhibited;
++  kLog.debug("compositor idle inhibit {}", inhibited ? "applies" : "gone or ignored");
++  applyInhibitLocks(m_dbusInhibitLocks + (inhibited ? 1 : 0));
++}
++
+ void IdleManager::setScreenSaverInhibitLocks(std::int64_t locks) {
+-  const std::int64_t next = std::max<std::int64_t>(0, locks);
++  m_dbusInhibitLocks = std::max<std::int64_t>(0, locks);
++  applyInhibitLocks(m_dbusInhibitLocks + (m_compositorInhibited ? 1 : 0));
++}
++
++void IdleManager::applyInhibitLocks(std::int64_t next) {
+   if (m_screenSaverInhibitLocks == next) {
+     return;
+   }
+@@ -204,7 +242,7 @@ void IdleManager::syncHeartbeat() {
+     return;
+   }
+ 
+-  m_heartbeatNotification = m_shellGlobals->createIdleNotification(kHeartbeatTimeoutMs);
++  m_heartbeatNotification = createNotification(kHeartbeatTimeoutMs);
+   if (m_heartbeatNotification == nullptr) {
+     kLog.warn("failed to register idle heartbeat for live status");
+     return;
+@@ -212,6 +250,13 @@ void IdleManager::syncHeartbeat() {
+ 
+   ext_idle_notification_v1_add_listener(m_heartbeatNotification, &kHeartbeatListener, this);
+   kLog.debug("registered idle heartbeat ({}ms)", kHeartbeatTimeoutMs);
++
++  if (m_onlyIgnoredInhibitors) {
++    m_compositorNotification = m_shellGlobals->createIdleNotification(kHeartbeatTimeoutMs);
++    if (m_compositorNotification != nullptr) {
++      ext_idle_notification_v1_add_listener(m_compositorNotification, &kCompositorIdleListener, this);
++    }
++  }
+ }
+ 
+ void IdleManager::destroyHeartbeat() {
+@@ -219,6 +264,12 @@ void IdleManager::destroyHeartbeat() {
+     ext_idle_notification_v1_destroy(m_heartbeatNotification);
+     m_heartbeatNotification = nullptr;
+   }
++  if (m_compositorNotification != nullptr) {
++    ext_idle_notification_v1_destroy(m_compositorNotification);
++    m_compositorNotification = nullptr;
++  }
++  m_compositorIdle = false;
++  m_inhibitProbeTimer.stop();
+   m_heartbeatCompositorIdle = false;
+ }
+ 
+@@ -256,7 +307,7 @@ void IdleManager::recreateBehaviorNotification(BehaviorState& behavior) {
+     return;
+   }
+ 
+-  behavior.notification = m_shellGlobals->createIdleNotification(timeoutMs);
++  behavior.notification = createNotification(timeoutMs);
+   if (behavior.notification == nullptr) {
+     kLog.warn("failed to re-register idle behavior '{}'", behavior.config.name);
+     return;
+@@ -425,6 +476,10 @@ void IdleManager::handleIdled(void* data, ext_idle_notification_v1* /*notificati
+   }
+ 
+   IdleManager& self = *behavior->owner;
++  self.probeCompositorInhibit();
++  if (behavior->phase != BehaviorPhase::Waiting) {
++    return;
++  }
+   if (self.screenSaverInhibited()) {
+     kLog.info(
+         "idle behavior '{}' suppressed (screensaver inhibit locks={}{})", behavior->config.name,
+@@ -513,6 +568,17 @@ void IdleManager::handleHeartbeatIdled(void* data, ext_idle_notification_v1* /*n
+   if (!self->screenSaverInhibited()) {
+     self->notifyLiveIdleChanged();
+   }
++  if (self->m_compositorNotification != nullptr) {
++    self->m_inhibitProbeTimer.startRepeating(kInhibitProbeInterval, [self] { self->probeCompositorInhibit(); });
++  }
++}
++
++void IdleManager::handleCompositorIdled(void* data, ext_idle_notification_v1* /*notification*/) {
++  static_cast<IdleManager*>(data)->m_compositorIdle = true;
++}
++
++void IdleManager::handleCompositorResumed(void* data, ext_idle_notification_v1* /*notification*/) {
++  static_cast<IdleManager*>(data)->m_compositorIdle = false;
+ }
+ 
+ void IdleManager::handleHeartbeatResumed(void* data, ext_idle_notification_v1* /*notification*/) {
+@@ -521,5 +587,6 @@ void IdleManager::handleHeartbeatResumed(void* data, ext_idle_notification_v1* /
+     return;
+   }
+   self->m_heartbeatCompositorIdle = false;
++  self->m_inhibitProbeTimer.stop();
+   self->notifyLiveIdleChanged();
+ }
+diff --git a/src/idle/idle_manager.h b/src/idle/idle_manager.h
+index ccb4e88..edceeee 100644
+--- a/src/idle/idle_manager.h
++++ b/src/idle/idle_manager.h
+@@ -44,6 +44,10 @@ public:
+   /// D-Bus screensaver inhibits (e.g. Chrome video playback). Suppresses idle actions while > 0; a
+   /// release restarts waiting countdowns once it outlasts a short debounce that absorbs inhibit renewals.
+   void setScreenSaverInhibitLocks(std::int64_t locks);
++  /// The compositor reports idle inhibition without saying whose it is. `onlyIgnored` answers whether every window that
++  /// inhibits right now belongs to an application the user does not want to keep the session awake. With it set,
++  /// countdowns follow raw input and inhibition is applied here; without it the compositor applies it as before.
++  void setIgnoredInhibitorProbe(std::function<bool()> onlyIgnored);
+   /// Apply locked timeouts without resuming completed actions or resetting unchanged timers.
+   void setSessionLocked(bool locked);
+   /// Seconds the compositor has reported session-idle (1s heartbeat notification); 0 when active or inhibited.
+@@ -53,6 +57,8 @@ public:
+   static void handleResumed(void* data, ext_idle_notification_v1* notification);
+   static void handleHeartbeatIdled(void* data, ext_idle_notification_v1* notification);
+   static void handleHeartbeatResumed(void* data, ext_idle_notification_v1* notification);
++  static void handleCompositorIdled(void* data, ext_idle_notification_v1* notification);
++  static void handleCompositorResumed(void* data, ext_idle_notification_v1* notification);
+ 
+ private:
+   enum class BehaviorPhase : std::uint8_t {
+@@ -73,6 +79,9 @@ private:
+   std::uint32_t effectiveTimeoutMilliseconds(const IdleBehaviorConfig& config) const;
+   /// True while media holds an inhibit, including the debounce that absorbs inhibit renewals.
+   bool screenSaverInhibited() const noexcept { return m_screenSaverInhibitLocks > 0 || m_inhibitReleasePending; }
++  void applyInhibitLocks(std::int64_t next);
++  void probeCompositorInhibit();
++  ext_idle_notification_v1* createNotification(std::uint32_t timeoutMs) const;
+   void applyScreenSaverInhibitRelease();
+   void clearBehaviors();
+   void syncHeartbeat();
+@@ -106,6 +115,12 @@ private:
+   ext_idle_notification_v1* m_heartbeatNotification = nullptr;
+   bool m_heartbeatCompositorIdle = false;
+   std::chrono::steady_clock::time_point m_heartbeatIdleSince;
++  std::function<bool()> m_onlyIgnoredInhibitors;
++  ext_idle_notification_v1* m_compositorNotification = nullptr; ///< honours inhibitors, unlike the heartbeat
++  bool m_compositorIdle = false;
++  bool m_compositorInhibited = false;
++  Timer m_inhibitProbeTimer;
++  std::int64_t m_dbusInhibitLocks = 0;
+   std::int64_t m_screenSaverInhibitLocks = 0;
+   bool m_inhibitReleasePending = false;
+   bool m_sessionLocked = false;
