@@ -53,17 +53,42 @@ up, which used to crash it), `crash-lock` and `hyprland` (windows and workspaces
 
 ## Install
 
+First get the repository and go into its folder:
+
 ```sh
 git clone https://github.com/dimon0406/galaxybook6-ultra-linux
-cd galaxybook6-ultra-linux/fn-keys       # any folder
-./install.sh
+cd galaxybook6-ultra-linux
 ```
 
-Run it as your normal user; it asks for the password when it needs root. `-y` answers yes to everything. Packages are built
-on your computer with `makepkg` and installed with `pacman`. If a build fails, nothing of that part is installed.
+Each folder is installed separately. For example, the camera:
 
-A good order for everything: camera, fn-keys, mic-led, fingerprint, power-button, light-sensor, power-profiles, noctalia,
-galaxy-book-menu, autoscroll, glass-theme, hyprland, crash-lock. Then restart.
+```sh
+cd camera
+./install.sh
+cd ..
+```
+
+Want everything? Run this from the repository folder:
+
+```sh
+bash -c '
+for part in camera fn-keys mic-led fingerprint power-button light-sensor power-profiles noctalia \
+            galaxy-book-menu autoscroll glass-theme hyprland crash-lock; do
+    echo "=== $part"
+    (cd "$part" && ./install.sh) || { echo "Stopped at $part, the parts after it were not installed."; exit 1; }
+done
+echo "Everything is installed. Restart the computer."
+'
+```
+
+It installs the parts in the right order, stops at the first error, and works in bash, zsh and fish. Before you start:
+`light-sensor` needs a file from Samsung. Download it as described in [light-sensor](light-sensor) and put it into that
+folder, or take `light-sensor` out of the list. `noctalia` is compiled on your computer, which takes a while; when
+pacman asks whether to remove the original `noctalia`, answer `y`, because Enter means no and stops the installation.
+
+Run the scripts as your normal user; they ask for the password when they need root. `./install.sh -y` answers yes to
+everything. Packages are built on your computer with `makepkg` and installed with `pacman`. If a build fails, nothing of that
+part is installed.
 
 ## Your own settings
 
