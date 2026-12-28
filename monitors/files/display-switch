@@ -1,0 +1,144 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Uses the modules of Monique by Marco Migozzi (https://github.com/ToRvaLDz/monique), which has the same license.
+"""Fn+F4: extend, mirror, external only, laptop only, with an on-screen note.
+  display-switch          the next mode
+  display-switch rescue   a monitor was unplugged: if no screen is on, turn the laptop screen on
+  display-switch --dry    only print the layout of every mode
+Monique writes the layout (monitors.lua). "Extend" brings back the layout saved for these monitors."""
+import copy, fcntl, glob, hashlib, json, os, subprocess, sys, time
+from pathlib import Path
+from monique.hyprland import HyprlandIPC
+from monique.models import PositionMode, Profile, ResolutionMode
+from monique.profile_manager import ProfileManager
+from monique.utils import load_app_settings
+
+RUN = Path(os.environ.get('XDG_RUNTIME_DIR') or '/tmp')
+RU = os.environ.get('LANG', '').startswith('ru')
+ORDER = ['extend', 'mirror', 'external', 'laptop']
+TEXT = {'extend': ('devices', 'Extend', 'Расширить'), 'mirror': ('copy', 'Mirror', 'Дублировать'),
+        'external': ('device-desktop', 'External only', 'Только внешний'), 'laptop': ('device-laptop', 'Laptop only', 'Только ноутбук'),
+        'none': ('device-desktop-off', 'No second screen', 'Нет второго экрана'),
+        'lid': ('device-laptop', 'Lid is closed', 'Крышка закрыта'), 'error': ('alert-circle', 'Could not switch display', 'Не удалось переключить экран')}
+ipc = HyprlandIPC()
+
+
+def osd(key):
+    icon, en, ru = TEXT[key]
+    msg = json.dumps({'icon': icon, 'value': ru if RU else en, 'inactive': key in ('none', 'lid', 'error')}, ensure_ascii=False)
+    try:
+        if subprocess.run(['noctalia', 'msg', 'osd-show', msg], capture_output=True, text=True, timeout=3).stdout.strip() == 'ok':
+            return
+    except (OSError, subprocess.SubprocessError):
+        pass
+    subprocess.Popen(['notify-send', '-a', 'Galaxy Book', '-t', '2000', '-e', ru if RU else en])
+
+
+def screens():
+    """The real monitors: virtual ones are left alone."""
+    raw = {m['name']: m for m in ipc.command_json('monitors all')}
+    ms = [m for m in ipc.get_monitors() if m.description and not m.name.startswith(('Tablet', 'HEADLESS', 'FALLBACK'))]
+    for m in ms:
+        src = str(raw.get(m.name, {}).get('mirrorOf', 'none'))
+        m.mirror_of = next((n for n, r in raw.items() if str(r['id']) == src and n != m.name), '')
+    return ms
+
+
+def lid_closed():
+    return any('closed' in Path(p).read_text() for p in glob.glob('/proc/acpi/button/lid/*/state'))
+
+
+def mode_of(ms):
+    inner, ext = [m for m in ms if m.is_internal], [m for m in ms if not m.is_internal]
+    if not any(m.enabled for m in inner): return 'external'
+    if not any(m.enabled for m in ext): return 'laptop'
+    return 'mirror' if any(m.mirror_of for m in ext) else 'extend'
+
+
+def memory(ms):
+    key = hashlib.sha1('|'.join(sorted(m.description for m in ms)).encode()).hexdigest()[:12]
+    return RUN / f'galaxybook6-display-{key}.json'
+
+
+def extended(ms):
+    """The layout of "extend": remembered in this session, else the Monique profile of these monitors, else as it is now."""
+    want, base = {m.description for m in ms}, None
+    try:
+        base = Profile.from_dict(json.loads(memory(ms).read_text()))
+    except (OSError, ValueError):
+        for p in sorted(ProfileManager().list_all(), key=lambda p: -p.last_applied_time):
+            if set(p.fingerprint) == want:
+                base = p; break
+    names = {m.description: m.name for m in ms}
+    out = copy.deepcopy(base.monitors if base else ms)
+    done = []
+    for m in sorted(out, key=lambda m: not m.is_internal):
+        m.name, m.enabled, m.mirror_of = names[m.description], True, ''
+        if m.width <= 0 or m.height <= 0:
+            m.resolution_mode = ResolutionMode.PREFERRED; m.position_mode = PositionMode.AUTO_RIGHT
+        elif any(m.x + m.logical_width > d.x + 1 and d.x + d.logical_width > m.x + 1 and
+                 m.y + m.logical_height > d.y + 1 and d.y + d.logical_height > m.y + 1 for d in done):
+            m.position_mode = PositionMode.AUTO_RIGHT
+        done.append(m)
+    return out
+
+
+def layout(mode, ms):
+    out = extended(ms)
+    inner = next(m for m in out if m.is_internal)
+    for m in out:
+        if mode == 'mirror' and not m.is_internal: m.mirror_of = inner.name
+        if mode == 'external' and m.is_internal or mode == 'laptop' and not m.is_internal: m.enabled = False
+    return out
+
+
+def apply(monitors):
+    s = load_app_settings()
+    ipc.apply_profile(Profile(name='display-switch', monitors=monitors), update_sddm=s.get('update_sddm', True),
+                      update_greetd=s.get('update_greetd', True), use_description=not s.get('use_port_names', False))
+
+
+def lit():
+    """Is any real monitor on?"""
+    return any(not m['disabled'] and m['width'] > 0 and not m['name'].startswith(('Tablet', 'HEADLESS', 'FALLBACK'))
+               for m in ipc.command_json('monitors all'))
+
+
+def laptop_on():
+    ms = [m for m in extended(screens()) if m.is_internal]
+    if ms: apply(ms)
+
+
+def main():
+    rescue = sys.argv[1:] == ['rescue']
+    if not rescue and sys.argv[1:] not in ([], ['--dry']): sys.exit(__doc__)
+    if rescue:
+        time.sleep(1.2)                                 # let Monique act first; without the lock, or a key press would be lost
+    lock = open(RUN / 'galaxybook6-display.lock', 'w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if rescue else fcntl.LOCK_NB))
+    except OSError:
+        return                                          # the previous switch is still running
+    if rescue:
+        if not lit(): laptop_on()
+        return
+    ms = screens()
+    if sys.argv[1:] == ['--dry']:                       # only show, change nothing
+        print('now:', mode_of(ms))
+        for k in ORDER: print('---', k); print(Profile(name=k, monitors=layout(k, ms)).generate_lua_config(use_description=True))
+        return
+    if all(m.is_internal for m in ms): return osd('none')
+    if not any(m.is_internal for m in ms): return osd('error')
+    if lid_closed(): return osd('lid')
+    now = mode_of(ms)
+    new = ORDER[(ORDER.index(now) + 1) % len(ORDER)]
+    if now == 'extend':
+        memory(ms).write_text(json.dumps(Profile(name='extend', monitors=ms).to_dict(), ensure_ascii=False))
+    apply(layout(new, ms))
+    time.sleep(1.5)
+    if not lit():                                       # the external one did not come on: never leave you without a picture
+        laptop_on(); time.sleep(1); return osd('error')
+    osd(new)
+
+
+main()

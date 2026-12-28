@@ -2,6 +2,7 @@
 
 | Key | What it does |
 |---|---|
+| Fn+F4 | screens: extend, mirror, external only, laptop only. Not in this folder, see [monitors](../monitors) |
 | Fn+F5 | touchpad off and on. It stays off after sleep, without the haptic click; after a restart it is on |
 | Fn+F10 | microphone off and on |
 | Fn+F11 | built-in camera off and on. Programs that are using it see black; nobody but root can open it while it is off |

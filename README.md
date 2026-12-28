@@ -45,6 +45,7 @@ model and ask before going on.
 | [autoscroll](autoscroll) | Hold the wheel and move the mouse to scroll, as in Windows. Pauses in games | |
 | [noctalia](noctalia) | Patched Noctalia: workspace overview that follows the fingers, a tab with shortcuts and your own buttons, lock and lid fixes | |
 | [hyprland](hyprland) | Hyprland config: gestures, 5 workspaces per monitor, windows that find their way back after undocking, hiding windows | cachyos-hypr-noctalia, best with noctalia |
+| [monitors](monitors) | Monique, a graphical monitor configurator, with fixes for new monitors, scales and gaps; Fn+F4 switches between extend, mirror, external only and laptop only | cachyos-hypr-noctalia |
 | [glass-theme](glass-theme) | The Glass look: 6 palettes, 12 wallpapers, font | cachyos-hypr-noctalia |
 
 **Sleep, lid and dock** have no folder of their own: the fixes are in `fingerprint` (reader after sleep), `fn-keys`
@@ -73,7 +74,7 @@ Want everything? Run this from the repository folder:
 ```sh
 bash -c '
 for part in camera fn-keys mic-led fingerprint power-button light-sensor power-profiles noctalia \
-            galaxy-book-menu autoscroll glass-theme hyprland crash-lock; do
+            galaxy-book-menu autoscroll glass-theme hyprland monitors crash-lock; do
     echo "=== $part"
     (cd "$part" && ./install.sh) || { echo "Stopped at $part, the parts after it were not installed."; exit 1; }
 done
@@ -92,7 +93,7 @@ part is installed.
 
 ## Your own settings
 
-Nothing is tied to one computer. Monitors, workspaces, keyboard layouts, mouse and cursor are set in one file,
+Nothing is tied to one computer. Monitors (unless you use [monitors](monitors)), workspaces, keyboard layouts, mouse and cursor are set in one file,
 `~/.config/hypr/galaxybook6/local.lua`, which the installer of `hyprland` makes from
 [local.lua.example](hyprland/local.lua.example) and never overwrites.
 
@@ -164,5 +165,5 @@ only. The code is meant to be the same, but the cleaned-up packages have not bee
 
 ## Licenses
 
-Our own files: [MIT](LICENSE). Patches keep the license of the project they belong to. Authors, sources and what may not be
+Our own files: [MIT](LICENSE), unless a file or its README says otherwise. Patches keep the license of the project they belong to. Authors, sources and what may not be
 shared: [THIRD-PARTY.md](THIRD-PARTY.md).

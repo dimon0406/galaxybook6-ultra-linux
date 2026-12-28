@@ -15,6 +15,8 @@ authors and keeps its own license. Sources of other projects are not copied here
 | `autoscroll` | [docloulou/Wayland-Wheeltani](https://github.com/docloulou/Wayland-Wheeltani) 1.4.0, commit `d316b7d` | 0BSD | `gb6-overlay.patch`, `gb6-jitter.patch`, `gb6-grab.patch` (apply to `crates/`), and our own programs around it (MIT) |
 | `noctalia` | [noctalia-dev/noctalia](https://github.com/noctalia-dev/noctalia) 5.8.0 | MIT | the patches in `noctalia-galaxybook6/patches` (MIT) and a `PKGBUILD` based on the Arch Linux package (Peter Jung, Robin Candau; Arch packaging is 0BSD) |
 | `power-profiles` | [power-profiles-daemon](https://gitlab.freedesktop.org/upower/power-profiles-daemon) 0.30 by Bastien Nocera, Mario Limonciello and others | GPL-3.0-only | `governor-and-handlers.patch` (applies to `src/` and `tests/`, GPL-3.0-only) and a `PKGBUILD` |
+| `monitors/monique-galaxybook6` | [Monique](https://github.com/ToRvaLDz/monique) 1.1.0 by Marco Migozzi, commit `3a5f01d` | GPL-3.0-or-later | `galaxy-book.patch` (applies to `src/monique/`, GPL-3.0-or-later) and a `PKGBUILD` based on the one of the project |
+| `monitors/files/display-switch` | written here, uses the modules of Monique | GPL-3.0-or-later | everything |
 | `hyprland`, `glass-theme` | meant to be used on top of the CachyOS package `cachyos-hypr-noctalia` | our files: MIT | our own files only, none of the CachyOS config |
 | `glass-theme/fonts` | [Onest](https://github.com/googlefonts/onest), The Onest Project Authors | SIL OFL 1.1, see `fonts/OFL.txt` | **a copy** of the font |
 | `glass-theme/wallpapers`, `palettes` | made for this theme | MIT | everything |

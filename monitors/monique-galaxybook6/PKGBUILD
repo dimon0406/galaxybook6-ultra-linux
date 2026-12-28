@@ -1,0 +1,37 @@
+# Monique by Marco Migozzi (https://github.com/ToRvaLDz/monique) with the changes in galaxy-book.patch, see ../README.md.
+# Based on the PKGBUILD of the project. Left out: its polkit rule, which lets a program write as root without a password
+# (only needed to copy the layout to the SDDM login screen).
+pkgname=monique-galaxybook6
+pkgver=1.1.0
+pkgrel=1
+_commit=3a5f01df7ac865a09c46cbb7e1d7cef85614b39c
+pkgdesc='Graphical monitor configurator (Monique): new monitors at once, valid scales, no gaps, safe around sleep'
+arch=('any')
+url='https://github.com/ToRvaLDz/monique'
+license=('GPL-3.0-or-later')
+depends=('python' 'python-gobject' 'python-cairo' 'gtk4' 'libadwaita')
+makedepends=('python-build' 'python-installer' 'python-setuptools' 'python-wheel')
+provides=("monique=${pkgver}")
+conflicts=('monique')
+source=("monique-${pkgver}.tar.gz::${url}/archive/${_commit}.tar.gz"
+        'galaxy-book.patch')
+sha256sums=('4e418cc2cc1a8ecedfad77811c41a7f5c33dc35b6c3a751a66a92587827e7615'
+            'b2dc95ca52bcf6522c058b05fab90a180d60c5eeac236e4f5382db2a887bcd9f')
+
+prepare() {
+	patch -d "monique-${_commit}" -Np1 -i "${srcdir}/galaxy-book.patch"
+}
+
+build() {
+	cd "monique-${_commit}"
+	python -m build --wheel --no-isolation
+}
+
+package() {
+	cd "monique-${_commit}"
+	python -m installer --destdir="${pkgdir}" dist/*.whl
+	install -Dm644 data/com.github.monique.desktop -t "${pkgdir}/usr/share/applications/"
+	install -Dm644 data/moniqued.service -t "${pkgdir}/usr/lib/systemd/user/"
+	install -Dm644 data/com.github.monique.svg -t "${pkgdir}/usr/share/icons/hicolor/scalable/apps/"
+	install -Dm644 LICENSE -t "${pkgdir}/usr/share/licenses/${pkgname}/"
+}

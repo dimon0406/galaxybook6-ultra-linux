@@ -1,0 +1,716 @@
+diff --git a/src/monique/daemon.py b/src/monique/daemon.py
+index 3c4c8ce..439df95 100644
+--- a/src/monique/daemon.py
++++ b/src/monique/daemon.py
+@@ -5,6 +5,7 @@ from __future__ import annotations
+ import asyncio
+ import contextlib
+ import logging
++import os
+ import signal
+ import time
+ 
+@@ -15,6 +16,7 @@ from .umbriel import UmbrielIPC
+ from .dbus_events import SystemBusWatcher
+ from .detect import IPCBackend, detect_backend
+ from .models import Profile, apply_clamshell, undo_clamshell
++from .layout import settle_layout
+ from .profile_manager import ProfileManager
+ from . import umbriel_workspaces
+ from .utils import get_pinned_profile, load_app_settings, save_active_profile
+@@ -41,6 +43,27 @@ NIRI_SETTLE_S_DEFAULT = 15  # Default settle time; overridden by user setting
+ NIRI_SETTLE_BASE = 10  # Extra base seconds added to settle (matches GUI confirm timeout)
+ RESUME_POLL_S = 0.5  # Interval between monitor reads while waiting for resume to settle
+ RESUME_TIMEOUT_S = 10.0  # Give up waiting for a stable read and apply what we have
++SESSION_POLL_S = 0.1  # galaxybook6: interval between checks while our VT is in the background
++SESSION_SETTLE_S = 0.4  # galaxybook6: the VT must stay in front this long before we touch the layout
++SUSPEND_LIMIT_S = 30.0  # galaxybook6: a "suspending" mark older than this (awake time) is stale
++
++
++def vt_in_front() -> bool:
++    """galaxybook6: is our VT the active one?
++
++    Around suspend the kernel switches to VT 63 and only switches back some
++    time after userspace is thawed.  In between, every modeset is refused:
++    an output enabled at that moment gets a 0x0 size, and Hyprland 0.57.2
++    aborts on the config reload ("Framebuffer incomplete").
++    """
++    number = os.environ.get("XDG_VTNR")
++    if not number:
++        return True
++    try:
++        with open("/sys/class/tty/tty0/active") as f:
++            return f.read().strip() == f"tty{number}"
++    except OSError:
++        return True
+ 
+ 
+ class MonitorDaemon:
+@@ -59,6 +82,41 @@ class MonitorDaemon:
+         self._assumed_lid_closed: bool = False
+         self._awaiting_stable: bool = False
+         self._asyncio_loop: asyncio.AbstractEventLoop | None = None
++        self._suspending_since: float | None = None
++        self._session_waiter: bool = False
++        self._session_force: bool = False
++
++    def _session_usable(self) -> bool:
++        since = self._suspending_since
++        if since is not None and time.monotonic() - since < SUSPEND_LIMIT_S:
++            return False
++        return vt_in_front() and not self._output_without_size()
++
++    def _output_without_size(self) -> bool:
++        """An output connected during suspend stays enabled at 0x0 until its modeset passes.
++
++        Reloading the config before that aborts Hyprland 0.57.2.
++        """
++        if not isinstance(self._ipc, HyprlandIPC):
++            return False
++        try:
++            return any(
++                not m.get("disabled") and not (m.get("width") and m.get("height"))
++                for m in self._ipc.command_json("monitors all")
++            )
++        except (OSError, ValueError):
++            return False  # no answer: the caller reports the connection error itself
++
++    async def _wait_session_usable(self) -> None:
++        """galaxybook6: hold every layout change until our VT is back in front."""
++        if self._session_usable():
++            return
++        log.info("Session is in the background or suspending, waiting")
++        good = 0.0
++        while good < SESSION_SETTLE_S:
++            await asyncio.sleep(SESSION_POLL_S)
++            good = good + SESSION_POLL_S if self._session_usable() else 0.0
++        log.info("Session is back in front")
+ 
+     async def run(self) -> None:
+         log.info("Starting Monique daemon")
+@@ -180,6 +238,16 @@ class MonitorDaemon:
+ 
+     async def _apply_best_profile(self, ipc: IPCBackend, *, force: bool = False) -> None:
+         """Query current monitors, find best profile, and apply it."""
++        if self._session_waiter:
++            # Someone already waits for the session and will read the monitors afterwards
++            self._session_force |= force
++            return
++        self._session_waiter, self._session_force = True, force
++        try:
++            await self._wait_session_usable()
++        finally:
++            self._session_waiter = False
++        force = self._session_force
+         try:
+             monitors = ipc.get_monitors()
+             fingerprint = sorted(m.description for m in monitors if m.description)
+@@ -195,7 +263,10 @@ class MonitorDaemon:
+             )
+             if profile:
+                 # Skip if we just applied the same profile
+-                if not force and profile.name == self._last_applied_profile:
++                # galaxybook6: only for the same monitors. The layout may have been changed by
++                # hand since (laptop panel off), and then an unplug must bring the panel back
++                if (not force and profile.name == self._last_applied_profile
++                        and set(fingerprint) == self._last_applied_fingerprint):
+                     log.info("Profile %s already applied, skipping", profile.name)
+                     return
+ 
+@@ -209,6 +280,9 @@ class MonitorDaemon:
+                 # recovery leg, it systematically stranded the daemon on the
+                 # degraded profile.
+ 
++                saved_profile = profile
++                profile = self._profile_mgr.with_known_extras(profile, monitors)
++
+                 # When clamshell is active, the daemon owns internal display
+                 # control.  First ensure internal monitors are enabled
+                 # (handles profiles saved with the old manual toggle), then
+@@ -264,6 +338,14 @@ class MonitorDaemon:
+                         )
+                         return
+ 
++                # galaxybook6: nothing can mirror an output that is off
++                off = {m.name for m in profile.monitors if not m.enabled}
++                for m in profile.monitors:
++                    if m.mirror_of in off:
++                        m.mirror_of = ""
++                for note in settle_layout(profile.monitors):
++                    log.info("%s", note)
++
+                 # Snapshot workspaces before applying
+                 ws_snapshot = ipc.get_workspaces()
+                 migrate = settings.get("migrate_workspaces", True)
+@@ -280,8 +362,8 @@ class MonitorDaemon:
+                     profile, update_sddm=update_sddm,
+                     update_greetd=update_greetd, use_description=use_desc,
+                 )
+-                profile.last_applied_time = time.time()
+-                self._profile_mgr.save(profile)
++                saved_profile.last_applied_time = time.time()
++                self._profile_mgr.save(saved_profile)
+                 self._last_apply_time = time.monotonic()
+                 self._last_applied_profile = profile.name
+                 self._last_applied_fingerprint = set(fingerprint)
+@@ -364,6 +446,7 @@ class MonitorDaemon:
+         SystemBusWatcher(
+             on_lid_change=self._on_lid_change,
+             on_resume=self._on_resume,
++            on_suspend=self._on_suspend,
+         ).start()
+ 
+     def _on_lid_change(self, closed: bool, initial: bool) -> None:
+@@ -379,12 +462,17 @@ class MonitorDaemon:
+         if not initial or (assumed_closed and not closed):
+             self._request_apply()
+ 
++    def _on_suspend(self) -> None:
++        """galaxybook6: no layout changes from here until we are back."""
++        self._suspending_since = time.monotonic()
++
+     def _on_resume(self) -> None:
+         """Back from suspend: monitors may have changed while we were asleep.
+ 
+         No hotplug event is delivered for a monitor plugged or unplugged
+         during suspend, so the layout has to be re-checked from scratch.
+         """
++        self._suspending_since = None
+         if self._ipc is None or self._asyncio_loop is None:
+             return
+         self._asyncio_loop.call_soon_threadsafe(self._start_resume_apply)
+@@ -402,6 +490,7 @@ class MonitorDaemon:
+             return
+         self._awaiting_stable = True
+         try:
++            await self._wait_session_usable()
+             await self._wait_for_stable(ipc)
+         finally:
+             self._awaiting_stable = False
+diff --git a/src/monique/dbus_events.py b/src/monique/dbus_events.py
+index 1e3fa81..c302a07 100644
+--- a/src/monique/dbus_events.py
++++ b/src/monique/dbus_events.py
+@@ -46,9 +46,11 @@ class SystemBusWatcher:
+         self,
+         on_lid_change: Callable[[bool, bool], None] | None = None,
+         on_resume: Callable[[], None] | None = None,
++        on_suspend: Callable[[], None] | None = None,
+     ) -> None:
+         self._on_lid_change = on_lid_change
+         self._on_resume = on_resume
++        self._on_suspend = on_suspend
+ 
+     def start(self) -> None:
+         """Start watching in a background thread. Returns immediately."""
+@@ -164,6 +166,8 @@ class SystemBusWatcher:
+         going_to_sleep = params.get_child_value(0).get_boolean()
+         if going_to_sleep:
+             log.info("System suspending")
++            if self._on_suspend is not None:
++                self._on_suspend()
+             return
+         log.info("System resumed, re-checking monitors")
+         self._on_resume()
+diff --git a/src/monique/hyprland.py b/src/monique/hyprland.py
+index 2bc3b76..f386132 100644
+--- a/src/monique/hyprland.py
++++ b/src/monique/hyprland.py
+@@ -128,7 +128,17 @@ class HyprlandIPC:
+     def get_monitors(self) -> list[MonitorConfig]:
+         """Query all connected monitors (including disabled) as MonitorConfig list."""
+         data = self.command_json("monitors all")
+-        return [MonitorConfig.from_hyprctl(m) for m in data]
++        monitors = [MonitorConfig.from_hyprctl(m) for m in data]
++        # galaxybook6: hyprctl gives the mirrored output as an id, and the place of that
++        # output instead of our own; show the mirror to the right of its source
++        by_id = {str(d.get("id")): m for d, m in zip(data, monitors)}
++        for d, m in zip(data, monitors):
++            source = by_id.get(str(d.get("mirrorOf", "none")))
++            if source is not None and source is not m:
++                m.mirror_of = source.name
++                m.x = round(source.x + source.logical_width)
++                m.y = source.y
++        return monitors
+ 
+     def get_workspaces(self) -> list[dict]:
+         """Query active workspaces."""
+diff --git a/src/monique/layout.py b/src/monique/layout.py
+index e830374..b5dea44 100644
+--- a/src/monique/layout.py
++++ b/src/monique/layout.py
+@@ -2,7 +2,7 @@
+ 
+ from __future__ import annotations
+ 
+-from .models import MonitorConfig, PositionMode
++from .models import MonitorConfig, PositionMode, ResolutionMode, ScaleMode
+ 
+ # Tolleranza in pixel logici per considerare due bordi a contatto
+ _TOUCH_TOL = 1
+@@ -88,3 +88,98 @@ def follow_resize(
+     below = _followers(monitors, index, True, old_height, old_width) if changed_y else {}
+     _shift(monitors, right, m.x, m.logical_width, False)
+     _shift(monitors, below, m.y, m.logical_height, True)
++
++
++# ── galaxybook6: scale and place exactly as Hyprland will use them ───────
++
++def hyprland_scale(width: int, height: int, scale: float) -> float:
++    """The scale Hyprland really uses for *scale*.
++
++    It only takes steps of 1/120 that give a whole logical size and silently
++    replaces anything else with the nearest one (1920x1080: 1.1 becomes 1.2).
++    """
++    if width <= 0 or height <= 0 or scale <= 0:
++        return scale
++    steps = round(scale * 120)
++    for d in range(91):
++        for n in (steps + d, steps - d):
++            if n >= 30 and width * 120 % n == 0 and height * 120 % n == 0:
++                exact = n / 120
++                return scale if abs(exact - scale) < 0.001 else round(exact, 7)
++    return scale
++
++
++def _touch(a: MonitorConfig, b: MonitorConfig) -> bool:
++    """True if the pointer can cross between the two: a shared edge, not a corner."""
++    ax, ay = a.x + a.logical_width, a.y + a.logical_height
++    bx, by = b.x + b.logical_width, b.y + b.logical_height
++    over_x, over_y = min(ax, bx) - max(a.x, b.x), min(ay, by) - max(a.y, b.y)
++    if over_x > _TOUCH_TOL and over_y > _TOUCH_TOL:
++        return False  # they overlap
++    return (abs(over_x) <= _TOUCH_TOL < over_y) or (abs(over_y) <= _TOUCH_TOL < over_x)
++
++
++def _covers(a: MonitorConfig, b: MonitorConfig) -> bool:
++    return (min(a.x + a.logical_width, b.x + b.logical_width) - max(a.x, b.x) > _TOUCH_TOL
++            and min(a.y + a.logical_height, b.y + b.logical_height) - max(a.y, b.y) > _TOUCH_TOL)
++
++
++def _nearest_place(m: MonitorConfig, placed: list[MonitorConfig]) -> tuple[int, int] | None:
++    """The closest spot where *m* shares an edge with a placed monitor and covers none."""
++    w, h = m.logical_width, m.logical_height
++
++    def along(pos: float, size: float, start: float, length: float) -> float:
++        # keep the shorter side entirely next to the longer one
++        lo, hi = sorted((start, start + length - size))
++        return max(lo, min(hi, pos))
++
++    best: tuple[float, int, int] | None = None
++    old = (m.x, m.y)
++    for p in placed:
++        pw, ph = p.logical_width, p.logical_height
++        y, x = along(old[1], h, p.y, ph), along(old[0], w, p.x, pw)
++        for cx, cy in ((p.x + pw, y), (p.x - w, y), (x, p.y + ph), (x, p.y - h)):
++            m.x, m.y = round(cx), round(cy)
++            if any(_covers(m, q) for q in placed):
++                continue
++            cost = abs(m.x - old[0]) + abs(m.y - old[1])
++            if best is None or cost < best[0]:
++                best = (cost, m.x, m.y)
++    m.x, m.y = old
++    return best and (best[1], best[2])
++
++
++def settle_layout(monitors: list[MonitorConfig]) -> list[str]:
++    """Make scales valid and close every gap; returns what was changed, for the user.
++
++    A layout whose monitors already touch is left exactly as it is.
++    """
++    notes: list[str] = []
++    for i, m in enumerate(monitors):
++        if not m.enabled or m.scale_mode != ScaleMode.EXPLICIT \
++                or m.resolution_mode != ResolutionMode.EXPLICIT:
++            continue
++        scale = hyprland_scale(m.width, m.height, m.scale)
++        if scale != m.scale:
++            old_w, old_h = m.logical_width, m.logical_height
++            notes.append(f"{m.model.strip() or m.name}: scale {m.scale:g} is not possible, using {scale:.4g}")
++            m.scale = scale
++            follow_resize(monitors, i, old_w, old_h)
++
++    todo = [m for m in monitors if _movable(m) and not m.mirror_of]
++    if len(todo) < 2:
++        return notes
++    todo.sort(key=lambda m: not m.is_internal)  # the laptop stays, the others come to it
++    placed = [todo.pop(0)]
++    while todo:
++        ready = next((m for m in todo if any(_touch(m, p) for p in placed)
++                      and not any(_covers(m, p) for p in placed)), None)
++        if ready is None:
++            ready = todo[0]
++            place = _nearest_place(ready, placed)
++            if place:
++                ready.x, ready.y = place
++                notes.append(f"{ready.model.strip() or ready.name}: moved next to the other screen")
++        todo.remove(ready)
++        placed.append(ready)
++    return notes
+diff --git a/src/monique/models.py b/src/monique/models.py
+index e5b3878..75b8c8d 100644
+--- a/src/monique/models.py
++++ b/src/monique/models.py
+@@ -769,6 +769,8 @@ class MonitorConfig:
+             scale_mode=ScaleMode.EXPLICIT,
+             transform=Transform(data.get("transform", 0)),
+             enabled=not disabled,
++            # galaxybook6: XRGB2101010 & co. are 10 bit; without this Apply reset them to 8
++            bitdepth=10 if "2101010" in str(data.get("currentFormat", "")) else 8,
+             vrr=vrr_val,
+             color_management=data.get("colorManagementPreset", ""),
+             # hyprctl non riporta il profilo ICC: le chiavi sono lette per
+diff --git a/src/monique/profile_manager.py b/src/monique/profile_manager.py
+index 095a672..7fe4691 100644
+--- a/src/monique/profile_manager.py
++++ b/src/monique/profile_manager.py
+@@ -57,6 +57,34 @@ class ProfileManager:
+                 profiles.append(Profile.from_dict(data))
+         return profiles
+ 
++    def with_known_extras(self, profile: Profile, monitors: list[MonitorConfig]) -> Profile:
++        """galaxybook6: *profile* as it should be applied to the connected *monitors*.
++
++        Port names follow the live ones (DP-1 may be the dock today and glasses
++        tomorrow; descriptions are what identifies a monitor).  A connected
++        monitor the profile does not know gets the settings saved for it in
++        another profile; settle_layout() then finds a free place for it.
++        """
++        result = Profile.from_dict(profile.to_dict())
++        live = {m.description: m for m in monitors if m.description}
++        for m in result.monitors:
++            if m.description in live:
++                m.name = live[m.description].name
++        missing = set(live) - set(result.fingerprint)
++        for other in sorted(self.list_all(), key=lambda p: p.last_applied_time, reverse=True):
++            for m in other.monitors:
++                if m.description in missing and m.enabled and not m.is_internal:
++                    missing.discard(m.description)
++                    m.name = live[m.description].name
++                    result.monitors.append(m)
++        # Never seen before: as it is now. Hyprland puts a new monitor in the corner
++        # (y = 0), where the pointer cannot reach it; settle_layout() brings it closer
++        for m in monitors:
++            if (m.description in missing and m.enabled and m.width > 0 and not m.is_internal
++                    and not m.name.startswith(("Tablet", "HEADLESS", "FALLBACK"))):
++                result.monitors.append(MonitorConfig.from_dict(m.to_dict()))
++        return result
++
+     def find_best_match(
+         self,
+         current_fingerprint: list[str],
+@@ -123,6 +151,14 @@ class ProfileManager:
+                         continue
+                     if m.enabled != cur.enabled:
+                         continue
++                    # galaxybook6: a mirror has no place of its own to compare
++                    if m.mirror_of != cur.mirror_of:
++                        enabled_matches += 1
++                        continue
++                    if m.mirror_of:
++                        enabled_matches += 1
++                        config_matches += 1
++                        continue
+                     enabled_matches += 1
+                     # Both disabled counts as config match
+                     if not m.enabled and not cur.enabled:
+diff --git a/src/monique/properties_panel.py b/src/monique/properties_panel.py
+index 077f0a9..7e36aaa 100644
+--- a/src/monique/properties_panel.py
++++ b/src/monique/properties_panel.py
+@@ -606,7 +606,11 @@ class PropertiesPanel(Gtk.Box):
+         # Scale
+         m.scale_mode = self._scale_mode.value(ScaleMode.EXPLICIT)
+         if m.scale_mode == ScaleMode.EXPLICIT:
+-            m.scale = round(self._spin_scale.get_value(), 2)
++            # galaxybook6: the row shows two digits; keep the exact scale (1.0666667)
++            # unless the user really changed it, or positions computed from 1.07 overlap
++            shown = round(self._spin_scale.get_value(), 2)
++            if shown != round(m.scale, 2):
++                m.scale = shown
+ 
+         # Transform
+         m.transform = Transform(self._combo_transform.get_selected())
+diff --git a/src/monique/window.py b/src/monique/window.py
+index 04f3838..81e36e7 100644
+--- a/src/monique/window.py
++++ b/src/monique/window.py
+@@ -16,11 +16,11 @@ from .profile_menu import ProfileMenu, ProfileSelection
+ from .profile_state import revert_target
+ from .unsaved_banner import UnsavedBanner
+ from .style import install_css
+-from .layout import follow_resize
++from .layout import follow_resize, settle_layout
+ from .properties_panel import PropertiesPanel
+ from .workspace_panel import WorkspacePanel
+ from .profile_manager import ProfileManager
+-from .models import MonitorConfig, Profile, WorkspaceRule, monitor_matches_identifier
++from .models import MonitorConfig, PositionMode, Profile, WorkspaceRule, monitor_matches_identifier
+ from .hypr_config import hyprland_config_paths, read_default_monitor, read_icc_profiles
+ from .config_paths import umbriel_monitors_path
+ from .kanshi_config import kanshi_monitors_path
+@@ -52,9 +52,11 @@ from .utils import (
+ )
+ 
+ import logging
++import socket
+ import subprocess
+ from pathlib import Path
+ import time
++import traceback
+ from typing import Callable
+ 
+ log = logging.getLogger(__name__)
+@@ -142,6 +144,7 @@ class MainWindow(Adw.ApplicationWindow):
+         self._setup_actions()
+         self._load_current_state(select_profile=True)
+         self._start_lid_monitor()
++        self._start_hotplug_watch()
+         self.connect("close-request", self._on_close_request)
+ 
+     # ── UI Construction ──────────────────────────────────────────────
+@@ -704,6 +707,108 @@ class MainWindow(Adw.ApplicationWindow):
+         except (OSError, GLib.Error) as e:
+             log.debug("Could not subscribe to UPower lid signal: %s", e)
+ 
++    def _start_hotplug_watch(self) -> None:
++        """galaxybook6: follow monitors plugged in or out while the window is open."""
++        self._hotplug_timer = 0
++        if not isinstance(self._ipc, HyprlandIPC) or not self._compositor_found:
++            return
++        try:
++            self._events = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++            self._events.connect(str(self._ipc.event_socket))
++            self._events.setblocking(False)
++        except OSError as e:
++            log.debug("Could not subscribe to compositor events: %s", e)
++            return
++        GLib.io_add_watch(
++            self._events.fileno(), GLib.PRIORITY_DEFAULT,
++            GLib.IOCondition.IN | GLib.IOCondition.HUP, self._on_compositor_event,
++        )
++
++    def _on_compositor_event(self, _fd: int, _cond: GLib.IOCondition) -> bool:
++        try:
++            data = self._events.recv(65536)
++        except BlockingIOError:
++            return True
++        except OSError:
++            return False
++        if not data:
++            return False
++        if b"monitoradded" in data or b"monitorremoved" in data:
++            if self._hotplug_timer:
++                GLib.source_remove(self._hotplug_timer)
++            # the daemon applies its profile 0.5 s after the event
++            self._hotplug_timer = GLib.timeout_add(1500, self._on_hotplug)
++        return True
++
++    def _on_hotplug(self) -> bool:
++        if self._confirm_timer_id:
++            return True  # "Keep Settings?" is open: look again afterwards
++        self._hotplug_timer = 0
++        known = {m.description for m in self._monitors}
++        if self._dirty:
++            # Unsaved edits stay; a new monitor is added next to them
++            try:
++                new = [m for m in self._ipc.get_monitors() if m.description not in known]
++            except (OSError, RuntimeError):
++                return False
++            if not new:
++                return False
++            self._monitors.extend(new)
++            self._place_disabled(self._monitors)
++            self._snapshot_sizes()
++            self._canvas.monitors = self._monitors
++        else:
++            self._inhibit_profile_switch = True
++            self._refresh_profile_list()
++            self._inhibit_profile_switch = False
++            self._base_profile_name = ""
++            self._load_current_state(select_profile=True)
++        for i, m in enumerate(self._monitors):
++            if m.description not in known:
++                self._canvas.selected_index = i
++                break
++        self._update_properties_for_selected()
++        self._refresh_monitor_dropdown()
++        return False
++
++    def _remember_external(self) -> None:
++        """galaxybook6: "Keep Settings" also remembers them for these very monitors.
++
++        A new profile is called after the external monitors, and the daemon
++        applies it by itself when they are plugged in.
++        """
++        external = [m for m in self._monitors if not m.is_internal and m.description]
++        name = " + ".join(f"{m.make} {m.model}".strip() or m.description for m in external)
++        wanted = {m.description for m in self._monitors if m.description}
++        try:
++            connected = {m.description for m in self._ipc.get_monitors() if m.description}
++        except (OSError, RuntimeError):
++            return
++        if not name or wanted != connected:
++            return
++        # One external monitor: its own profile, whatever it is called, follows the last
++        # "Keep".  Bigger sets (the dock) change only with Save.
++        same = [p for p in self._profile_mgr.list_all() if set(p.fingerprint) == wanted]
++        if same:
++            if len(external) > 1:
++                return
++            names = [p.name for p in same]
++            latest = max(same, key=lambda p: p.last_applied_time).name
++            name = self._current_profile_name if self._current_profile_name in names else latest
++        self._profile_mgr.save(Profile(
++            name=name, monitors=list(self._monitors),
++            workspace_rules=list(self._workspace_rules),
++            last_applied_time=time.time(),
++        ))
++        self._dirty = False
++        self._current_modified_profile = None
++        self._current_profile_name = name
++        self._inhibit_profile_switch = True
++        self._refresh_profile_list()
++        self._select_profile_by_name(name)
++        self._inhibit_profile_switch = False
++        self._base_profile_name = name
++
+     def _on_lid_changed(self) -> bool:
+         """Called on the main thread when lid state changes."""
+         self._update_clamshell_indicators()
+@@ -835,7 +940,18 @@ class MainWindow(Adw.ApplicationWindow):
+     def _place_disabled(monitors: list[MonitorConfig]) -> None:
+         """Position disabled monitors below the active layout so they're visible."""
+         enabled = [m for m in monitors if m.enabled]
+-        disabled = [m for m in monitors if not m.enabled]
++        # galaxybook6: a disabled monitor with a place of its own (laptop panel with the lid
++        # closed) keeps it; only those without one or covering an active monitor are moved
++        def covers(m: MonitorConfig) -> bool:
++            return any(
++                m.x + m.logical_width > e.x + 1 and e.x + e.logical_width > m.x + 1
++                and m.y + m.logical_height > e.y + 1 and e.y + e.logical_height > m.y + 1
++                for e in enabled
++            )
++        disabled = [
++            m for m in monitors
++            if not m.enabled and (m.position_mode != PositionMode.EXPLICIT or covers(m))
++        ]
+         if not disabled:
+             return
+ 
+@@ -936,7 +1052,8 @@ class MainWindow(Adw.ApplicationWindow):
+         """If the current monitor layout matches a saved profile, select it."""
+         current_fp = sorted(m.description for m in self._monitors if m.description)
+         match = self._profile_mgr.find_best_match(current_fp, self._monitors, exact_config=True)
+-        if match is None:
++        # galaxybook6: a profile that lacks a connected monitor would hide it from the window
++        if match is None or set(match.fingerprint) != set(current_fp):
+             return
+         model = self._profile_dropdown.get_model()
+         for i in range(model.get_n_items()):
+@@ -1148,6 +1265,14 @@ class MainWindow(Adw.ApplicationWindow):
+             # Select the saved profile in the dropdown
+             self._select_profile_by_name(name)
+             self._inhibit_profile_switch = False
++            # galaxybook6: saved for the monitors connected right now: use it right now
++            try:
++                live = self._layout_key(self._ipc.get_monitors())
++            except (OSError, RuntimeError, ValueError):
++                return
++            wanted = self._layout_key(self._monitors)
++            if set(live) == set(wanted) and live != wanted:
++                self._on_apply_clicked(None)
+         self._on_save_clicked(btn, success_cb=after_save, prefer_new=prefer_new)
+ 
+ 
+@@ -1321,10 +1446,57 @@ class MainWindow(Adw.ApplicationWindow):
+     # ── Apply ────────────────────────────────────────────────────────
+ 
+     def _on_apply_clicked(self, btn) -> None:
++        """galaxybook6: apply, and never fail silently (see ~/.local/state/monique.log)."""
++        try:
++            self._apply_layout()
++        except Exception as e:  # noqa: BLE001 - shown to the user and logged
++            self._note_apply(f"Apply failed\n{traceback.format_exc()}")
++            self._toast(f"Apply failed: {e}")
++
++    @staticmethod
++    def _note_apply(text: str) -> None:
++        path = Path(GLib.get_user_state_dir()) / "monique.log"
++        try:
++            path.parent.mkdir(parents=True, exist_ok=True)
++            old = path.read_text(encoding="utf-8")[-20000:] if path.exists() else ""
++            path.write_text(f"{old}{time.strftime('%F %T')} {text}\n", encoding="utf-8")
++        except OSError:
++            pass
++
++    @staticmethod
++    def _layout_key(monitors: list[MonitorConfig]) -> dict:
++        return {
++            m.description: (
++                (m.width, m.height, round(m.refresh_rate), round(m.scale, 2), m.transform.value,
++                 m.mirror_of, *(() if m.mirror_of else (m.x, m.y))) if m.enabled else None
++            )
++            for m in monitors if m.description
++        }
++
++    def _check_applied(self, wanted: dict) -> bool:
++        """Compare what Hyprland really uses with what was asked for."""
++        try:
++            live = self._layout_key(self._ipc.get_monitors())
++        except (OSError, RuntimeError, ValueError):
++            return False
++        wrong = [d for d, v in wanted.items() if d in live and live[d] != v]
++        self._note_apply(f"asked {wanted}\n  live {live}\n  {'DIFFERS: ' + ', '.join(wrong) if wrong else 'ok'}")
++        if wrong:
++            self._toast(f"Hyprland did not take all settings: {', '.join(wrong)}")
++        return False
++
++    def _apply_layout(self) -> None:
+         """Apply the current configuration with backup and confirmation."""
+         if not self._compositor_found:
+             self._toast(NO_COMPOSITOR_MESSAGE)
+             return
++        notes = settle_layout(self._monitors) if isinstance(self._ipc, HyprlandIPC) else []
++        if notes:
++            self._snapshot_sizes()
++            self._update_properties_for_selected()
++            self._refresh_monitor_dropdown()
++            self._canvas.queue_draw()
++            self._toast("; ".join(notes))
+         profile = Profile(
+             name=self._current_profile_name or "applied",
+             monitors=list(self._monitors),
+@@ -1386,6 +1558,9 @@ class MainWindow(Adw.ApplicationWindow):
+                     path.unlink()
+             return
+ 
++        if isinstance(self._ipc, HyprlandIPC):
++            GLib.timeout_add(1500, self._check_applied, self._layout_key(self._monitors))
++
+         # Migrate orphaned workspaces if setting is on (Niri does it natively)
+         if umbriel_layout is not None:
+             enabled = umbriel_workspaces.enabled_keys(self._ipc, profile)
+@@ -1409,9 +1584,12 @@ class MainWindow(Adw.ApplicationWindow):
+         """
+         self._previous_pin = get_pinned_profile()
+         saved = self._current_profile_name and self._profile_mgr.load(self._current_profile_name)
+-        if saved and connected:
++        # galaxybook6: the pin only settles a tie between profiles for the same monitors
++        rivals = sum(set(p.fingerprint) == set(connected) for p in self._profile_mgr.list_all())
++        if saved and connected and rivals > 1:
+             save_pinned_profile(self._current_profile_name, connected)
+-        else:
++        elif not saved and self._previous_pin and self._previous_pin[1] == sorted(connected):
++            # galaxybook6: a choice made for other monitors (the dock) stays
+             save_pinned_profile(None)
+ 
+     def _migrate_orphaned_workspaces(self, profile: Profile) -> None:
+@@ -1478,6 +1656,7 @@ class MainWindow(Adw.ApplicationWindow):
+                     bak.unlink()
+             self._confirm_created_paths = []
+             self._migrated_workspaces = []
++            self._remember_external()
+             self._base_profile_name = self._current_profile_name
+             self._last_applied_time = time.time()
+             # update profile's last applied time if applicable

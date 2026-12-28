@@ -16,6 +16,7 @@ BLOCKS = {                                       # in this order in the file
     'glass-theme': 'pcall(function() require("noctalia").apply_theme() end)\nrequire("config.glass")\n',
     'galaxy-book-menu': '-- VRR as chosen in the Galaxy Book menu\npcall(dofile, "/usr/share/galaxybook6-tray/vrr.lua")\n',
     'hyprland': 'require("galaxybook6.settings")\nrequire("galaxybook6.galaxybook6")\n',
+    'monitors': '-- Monique and Fn+F4\nrequire("galaxybook6.display")\n',
 }
 ANIM = 'require("config.animations")\n'
 ANIM_OFF = '-- require("config.animations") -- galaxybook6 glass-theme: it would override the animations of glass\n'
