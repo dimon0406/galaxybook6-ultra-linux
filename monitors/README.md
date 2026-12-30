@@ -24,6 +24,10 @@ mouse. Enter applies, Esc closes. Fn+F4 sends Super+P, so both do the same, and 
 
 ## What the patch changes in Monique
 
+The patch is for version 1.1.1. That move from 1.1.0 was checked in a virtual machine only: docking, undocking, the lid and sleep with virtual monitors.
+One test of the project, `test_pinned_profile_survives_the_standby_flap_it_causes`, fails with the patch, as it did with 1.1.0: the daemon applies
+the same profile once more.
+
 * A monitor you plug in shows up in the open window at once. Before, a new monitor (a TV, AR glasses) could be missing even
   after a restart of Monique: a profile without it was loaded because half of the monitors matched.
 * "Keep Settings" and "Save" remember a new monitor by its name, whatever port it is on. Save also applies the layout.

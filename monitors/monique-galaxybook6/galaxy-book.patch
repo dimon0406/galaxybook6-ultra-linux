@@ -432,7 +432,7 @@ index 077f0a9..7e36aaa 100644
          # Transform
          m.transform = Transform(self._combo_transform.get_selected())
 diff --git a/src/monique/window.py b/src/monique/window.py
-index 04f3838..81e36e7 100644
+index 0309a78..8eee638 100644
 --- a/src/monique/window.py
 +++ b/src/monique/window.py
 @@ -16,11 +16,11 @@ from .profile_menu import ProfileMenu, ProfileSelection

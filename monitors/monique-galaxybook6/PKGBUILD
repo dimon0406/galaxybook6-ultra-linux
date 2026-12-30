@@ -2,9 +2,9 @@
 # Based on the PKGBUILD of the project. Left out: its polkit rule, which lets a program write as root without a password
 # (only needed to copy the layout to the SDDM login screen).
 pkgname=monique-galaxybook6
-pkgver=1.1.0
+pkgver=1.1.1
 pkgrel=1
-_commit=3a5f01df7ac865a09c46cbb7e1d7cef85614b39c
+_commit=2996409eaf6ce1083d6c906b385cbdfc49deac67
 pkgdesc='Graphical monitor configurator (Monique): new monitors at once, valid scales, no gaps, safe around sleep'
 arch=('any')
 url='https://github.com/ToRvaLDz/monique'
@@ -15,8 +15,8 @@ provides=("monique=${pkgver}")
 conflicts=('monique')
 source=("monique-${pkgver}.tar.gz::${url}/archive/${_commit}.tar.gz"
         'galaxy-book.patch')
-sha256sums=('4e418cc2cc1a8ecedfad77811c41a7f5c33dc35b6c3a751a66a92587827e7615'
-            'b2dc95ca52bcf6522c058b05fab90a180d60c5eeac236e4f5382db2a887bcd9f')
+sha256sums=('588f0817a64dd4d84fb3fddd1cc38b17a72fdc255ac76f4fcc416880740230ae'
+            '4a5ec6e9b8ab0e893b38fd5781dd204b2b289defb97f3496368d2020b14c48cb')
 
 prepare() {
 	patch -d "monique-${_commit}" -Np1 -i "${srcdir}/galaxy-book.patch"
