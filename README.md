@@ -45,7 +45,7 @@ model and ask before going on.
 | [autoscroll](autoscroll) | Hold the wheel and move the mouse to scroll, as in Windows. Pauses in games | |
 | [noctalia](noctalia) | Patched Noctalia: workspace overview that follows the fingers, a tab with shortcuts and your own buttons, lock and lid fixes | |
 | [hyprland](hyprland) | Hyprland config: gestures, 5 workspaces per monitor, windows that find their way back after undocking, hiding windows | cachyos-hypr-noctalia, best with noctalia |
-| [monitors](monitors) | Monique, a graphical monitor configurator, with fixes for new monitors, scales and gaps; Fn+F4 switches between extend, mirror, external only and laptop only | cachyos-hypr-noctalia |
+| [monitors](monitors) | Monique, a graphical monitor configurator, with fixes for new monitors, scales and gaps; Super+P and Fn+F4 open a menu: laptop only, mirror, extend, external only | cachyos-hypr-noctalia |
 | [glass-theme](glass-theme) | The Glass look: 6 palettes, 12 wallpapers, font | cachyos-hypr-noctalia |
 
 **Sleep, lid and dock** have no folder of their own: the fixes are in `fingerprint` (reader after sleep), `fn-keys`

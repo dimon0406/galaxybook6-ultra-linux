@@ -1,8 +1,8 @@
-# Monitors: Monique and Fn+F4
+# Monitors: Monique, Super+P and Fn+F4
 
 [Monique](https://github.com/ToRvaLDz/monique) by Marco Migozzi is a graphical monitor configurator: drag the screens, save the
 layout as a profile, and its daemon applies the profile whose monitors are connected. Here it is with a patch, plus a
-switch for Fn+F4. Needs Hyprland 0.55 or later with the Lua config of CachyOS.
+menu of screen modes for Super+P and Fn+F4. Needs Hyprland 0.55 or later with the Lua config of CachyOS.
 
 ```sh
 ./install.sh
@@ -11,15 +11,16 @@ switch for Fn+F4. Needs Hyprland 0.55 or later with the Lua config of CachyOS.
 
 Log out and in afterwards. An installed original `monique` is replaced; your profiles are kept.
 
-## Fn+F4
+## Super+P and Fn+F4
 
-Extend → mirror → external only → laptop only, with a note on the screen. The key sends Super+P, as in Windows, so Super+P does
-the same and the colour picker of CachyOS moves to **Super+Shift+P**.
+A menu as in Windows: laptop only, mirror, extend, external only. The key again goes to the next line; or use the arrows, 1–4 or the
+mouse. Enter applies, Esc closes. Fn+F4 sends Super+P, so both do the same, and the colour picker of CachyOS moves to
+**Super+Shift+P**.
 
 * "Extend" brings back the layout you saved for these monitors.
 * Unplug the monitor in "external only" and the laptop screen comes on by itself.
 * No second screen, or the lid is closed: the note says so and nothing changes.
-* After sleep and at login the saved profile is applied, not the last Fn+F4 mode.
+* After sleep and at login the saved profile is applied, not the last mode from the menu.
 
 ## What the patch changes in Monique
 
@@ -36,4 +37,4 @@ the same and the colour picker of CachyOS moves to **Super+Shift+P**.
 
 The package leaves out Monique's polkit rule, so it does not copy the layout to the SDDM login screen.
 
-Monique is under the GPL-3.0-or-later, and so are the patch and `display-switch`, which uses its modules.
+Monique is under the GPL-3.0-or-later, and so are the patch and `display-switch`, which uses its modules, and `display-menu`.

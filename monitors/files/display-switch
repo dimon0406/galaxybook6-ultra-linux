@@ -1,8 +1,10 @@
 #!/usr/bin/python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Uses the modules of Monique by Marco Migozzi (https://github.com/ToRvaLDz/monique), which has the same license.
-"""Fn+F4: extend, mirror, external only, laptop only, with an on-screen note.
+"""Screen modes for Super+P and Fn+F4: extend, mirror, external only, laptop only, with an on-screen note.
   display-switch          the next mode
+  display-switch state    print the mode now (or show a note that says why there is nothing to switch), for display-menu
+  display-switch set X    switch to extend, mirror, external or laptop
   display-switch rescue   a monitor was unplugged: if no screen is on, turn the laptop screen on
   display-switch --dry    only print the layout of every mode
 Monique writes the layout (monitors.lua). "Extend" brings back the layout saved for these monitors."""
@@ -111,7 +113,8 @@ def laptop_on():
 
 def main():
     rescue = sys.argv[1:] == ['rescue']
-    if not rescue and sys.argv[1:] not in ([], ['--dry']): sys.exit(__doc__)
+    pick = sys.argv[2] if len(sys.argv) == 3 and sys.argv[1] == 'set' and sys.argv[2] in ORDER else None
+    if not rescue and not pick and sys.argv[1:] not in ([], ['state'], ['--dry']): sys.exit(__doc__)
     if rescue:
         time.sleep(1.2)                                 # let Monique act first; without the lock, or a key press would be lost
     lock = open(RUN / 'galaxybook6-display.lock', 'w')
@@ -131,7 +134,9 @@ def main():
     if not any(m.is_internal for m in ms): return osd('error')
     if lid_closed(): return osd('lid')
     now = mode_of(ms)
-    new = ORDER[(ORDER.index(now) + 1) % len(ORDER)]
+    if sys.argv[1:] == ['state']: return print(now)
+    new = pick or ORDER[(ORDER.index(now) + 1) % len(ORDER)]
+    if new == now: return osd(new)
     if now == 'extend':
         memory(ms).write_text(json.dumps(Profile(name='extend', monitors=ms).to_dict(), ensure_ascii=False))
     apply(layout(new, ms))
