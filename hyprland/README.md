@@ -17,6 +17,8 @@ Then put your monitors, keyboard and mouse into `~/.config/hypr/galaxybook6/loca
 * **Super+Shift+arrows** move a window one step, over the edge to the next monitor.
 * **Touchpad**: 3 fingers sideways change the workspace, up opens the overview (needs [noctalia](../noctalia)), down closes it;
   4 fingers up full screen, down back or hide. Off in full-screen games.
+* **Zoom**: while you share the screen, the toolbar, its menus and drawing take clicks and can be moved; the preview before a meeting
+  opens in full size.
 * Hyprland runs on the Intel graphics, so the NVIDIA card can sleep.
 * Two-finger right click, no tap to click (change it in `local.lua`).
 * Noctalia: fingerprint on the lock screen, lock after 5 minutes, screen off after 10, sleep after 15.
