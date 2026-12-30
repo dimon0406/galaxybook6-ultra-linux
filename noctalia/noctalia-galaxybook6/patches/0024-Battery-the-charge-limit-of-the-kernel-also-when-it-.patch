@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 17:46:31 +0000
+Subject: [PATCH] Battery: the charge limit of the kernel, also when it changes
+
+---
+ src/dbus/upower/upower_service.cpp          | 26 +++++++++++++++++++++
+ src/dbus/upower/upower_service.h            |  2 ++
+ src/shell/control_center/tabs/power_tab.cpp |  2 ++
+ 3 files changed, 30 insertions(+)
+
+diff --git a/src/dbus/upower/upower_service.cpp b/src/dbus/upower/upower_service.cpp
+index 55465e0..ce950f2 100644
+--- a/src/dbus/upower/upower_service.cpp
++++ b/src/dbus/upower/upower_service.cpp
+@@ -834,6 +834,7 @@ void UPowerService::syncFlowTimer() {
+   }
+   readFlow();
+   m_flowTimer.startRepeating(std::chrono::seconds(5), [this] {
++    refreshChargeStop();
+     const BatteryFlow before = m_flow;
+     readFlow();
+     const auto minutes = [](std::int64_t seconds) { return seconds / 60; };
+@@ -847,6 +848,31 @@ void UPowerService::syncFlowTimer() {
+   });
+ }
+ 
++void UPowerService::refreshChargeStop() {
++  bool changed = false;
++  for (auto& device : m_devices) {
++    if (!device.info.isLaptopBattery()) {
++      continue;
++    }
++    const auto now = upower::detail::readChargeThresholdsFromSysfs(device.info.nativePath);
++    auto& limit = device.info.chargeLimit;
++    if (now.start != limit.effectiveStart || now.end != limit.effectiveEnd) {
++      limit.effectiveStart = now.start;
++      limit.effectiveEnd = now.end;
++      changed = true;
++    }
++  }
++  if (!changed) {
++    return;
++  }
++  if (m_flowTimer.active()) {
++    readFlow(); // the time is counted up to the limit
++  }
++  if (m_changeCallback) {
++    m_changeCallback(UPowerChange{.origin = ChangeOrigin::Flow}); // the bar shows the time too
++  }
++}
++
+ void UPowerService::readFlow() {
+   const UPowerDeviceInfo* battery = defaultSystemBattery();
+   if (battery == nullptr) {
+diff --git a/src/dbus/upower/upower_service.h b/src/dbus/upower/upower_service.h
+index 9ff838e..1a326c9 100644
+--- a/src/dbus/upower/upower_service.h
++++ b/src/dbus/upower/upower_service.h
+@@ -177,6 +177,8 @@ public:
+   const UPowerState& state() const noexcept { return m_state; }
+   // galaxybook6: measured flow of the system battery; empty on battery power.
+   const BatteryFlow& batteryFlow() const noexcept { return m_flow; }
++  // galaxybook6: read the charge limit from the kernel again. UPower says nothing when somebody else changes it.
++  void refreshChargeStop();
+   // Object path of the peripheral battery backing state() on machines without a system battery;
+   // empty when state() follows the system battery or no battery at all.
+   const std::string& statePeripheralPath() const noexcept { return m_statePeripheralPath; }
+diff --git a/src/shell/control_center/tabs/power_tab.cpp b/src/shell/control_center/tabs/power_tab.cpp
+index e6b799f..87d624c 100644
+--- a/src/shell/control_center/tabs/power_tab.cpp
++++ b/src/shell/control_center/tabs/power_tab.cpp
+@@ -423,6 +423,7 @@ void PowerTab::setActive(bool active) {
+     m_savedRest = SystemPowerReader::loadRest();
+     m_powerMeter.emplace(m_savedRest);
+   }
++  m_upower->refreshChargeStop();
+   m_powerReading = std::make_shared<PowerReading>();
+   measurePower();
+   m_powerTimer.startRepeating(std::chrono::seconds(1), [this] { measurePower(); });
+@@ -450,6 +451,7 @@ void PowerTab::measurePower() {
+ }
+ 
+ void PowerTab::powerMeasured(const SystemPowerReader::Reading& reading) {
++  m_upower->refreshChargeStop();
+   const UPowerDeviceInfo* battery = m_upower->defaultSystemBattery();
+   if (battery == nullptr) {
+     return;

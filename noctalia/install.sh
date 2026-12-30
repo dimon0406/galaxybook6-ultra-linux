@@ -8,5 +8,6 @@ if [ -n "$repo" ] && [ "$(vercmp "$repo" "$ours")" -gt 0 ]; then
     confirm "Install the older, patched $ours?" || die "stopped, nothing was changed"
 fi
 build_install noctalia-galaxybook6
+sudo systemctl start galaxybook6-power.socket || note "the energy counter starts after a restart, until then the Power tab shows only the battery"
 say "Done. Restart Noctalia or log in again."
 note "Going back: ./uninstall.sh. New Noctalia versions: ./rebuild.sh"

@@ -1,0 +1,10 @@
+[Unit]
+Description=Processor energy counter for the desktop panel
+
+[Socket]
+ListenStream=/run/galaxybook6-power.sock
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

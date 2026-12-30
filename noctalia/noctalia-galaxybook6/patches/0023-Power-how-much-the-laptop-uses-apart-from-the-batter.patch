@@ -1,0 +1,557 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 17:31:54 +0000
+Subject: [PATCH] Power: how much the laptop uses, apart from the battery flow
+
+---
+ assets/translations/en.json                 |   2 +
+ assets/translations/ru.json                 |   2 +
+ meson.build                                 |   1 +
+ src/shell/control_center/tabs/power_tab.cpp | 109 +++++++++++++-
+ src/shell/control_center/tabs/power_tab.h   |  18 +++
+ src/system/system_power.cpp                 | 158 ++++++++++++++++++++
+ src/system/system_power.h                   | 129 ++++++++++++++++
+ 7 files changed, 416 insertions(+), 3 deletions(-)
+ create mode 100644 src/system/system_power.cpp
+ create mode 100644 src/system/system_power.h
+
+diff --git a/assets/translations/en.json b/assets/translations/en.json
+index 9c55974..15cfb2c 100644
+--- a/assets/translations/en.json
++++ b/assets/translations/en.json
+@@ -530,6 +530,8 @@
+       "power-profile": "Power Profile",
+       "time-to-empty": "{time} remaining",
+       "time-to-full": "{time} until full",
++      "system-watts": "System {watts} W",
++      "battery-watts": "Battery {watts}",
+       "time-to-limit": "{time} until {limit} %",
+       "unknown-device": "Unknown device"
+     },
+diff --git a/assets/translations/ru.json b/assets/translations/ru.json
+index 676b860..5ce7ec5 100644
+--- a/assets/translations/ru.json
++++ b/assets/translations/ru.json
+@@ -530,6 +530,8 @@
+       "power-profile": "Режим питания",
+       "time-to-empty": "Осталось {time}",
+       "time-to-full": "Осталось до полной зарядки: {time}",
++      "system-watts": "Система {watts} Вт",
++      "battery-watts": "Батарея {watts}",
+       "time-to-limit": "До {limit} %: {time}",
+       "unknown-device": "Неизвестное устройство"
+     },
+diff --git a/meson.build b/meson.build
+index fc3e602..a37e377 100644
+--- a/meson.build
++++ b/meson.build
+@@ -915,6 +915,7 @@ _noctalia_sources = files(
+   'src/system/cpu_temp_sensor.cpp',
+   'src/system/intel_gpu.cpp',
+   'src/system/system_monitor_service.cpp',
++  'src/system/system_power.cpp',
+   'src/system/weather_service.cpp',
+   'src/time/time_service.cpp',
+   'src/time/time_format.cpp',
+diff --git a/src/shell/control_center/tabs/power_tab.cpp b/src/shell/control_center/tabs/power_tab.cpp
+index ea20a93..e6b799f 100644
+--- a/src/shell/control_center/tabs/power_tab.cpp
++++ b/src/shell/control_center/tabs/power_tab.cpp
+@@ -1,9 +1,11 @@
+ #include "shell/control_center/tabs/power_tab.h"
+ 
++#include "core/deferred_call.h"
+ #include "dbus/power/power_profiles_service.h"
+ #include "dbus/upower/upower_service.h"
+ #include "i18n/i18n.h"
+ #include "render/core/renderer.h"
++#include "shell/panel/panel_manager.h"
+ #include "time/time_format.h"
+ #include "ui/builders.h"
+ #include "ui/controls/toggle.h"
+@@ -11,11 +13,15 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <cmath>
+ #include <cstdint>
++#include <filesystem>
+ #include <format>
++#include <fstream>
+ #include <memory>
+ #include <optional>
+ #include <string>
++#include <thread>
+ 
+ using namespace control_center;
+ 
+@@ -395,7 +401,83 @@ void PowerTab::buildPeripheralsCard(Flex& root, float scale) {
+   root.addChild(std::move(card));
+ }
+ 
++// galaxybook6: the counters and the GPU are asked only while somebody looks at them.
++void PowerTab::setActive(bool active) {
++  if (active == (m_powerReading != nullptr)) {
++    return;
++  }
++  m_systemPower.reset();
++  if (!active) {
++    m_powerTimer.stop();
++    m_powerReading.reset();
++    if (m_powerMeter && std::abs(m_powerMeter->rest() - m_savedRest) >= 0.1) {
++      m_savedRest = m_powerMeter->rest();
++      SystemPowerReader::saveRest(m_savedRest);
++    }
++    return;
++  }
++  if (m_upower == nullptr) {
++    return;
++  }
++  if (!m_powerMeter) {
++    m_savedRest = SystemPowerReader::loadRest();
++    m_powerMeter.emplace(m_savedRest);
++  }
++  m_powerReading = std::make_shared<PowerReading>();
++  measurePower();
++  m_powerTimer.startRepeating(std::chrono::seconds(1), [this] { measurePower(); });
++}
++
++void PowerTab::measurePower() {
++  if (m_powerReading == nullptr || m_powerReading->busy) {
++    return;
++  }
++  m_powerReading->busy = true;
++  std::thread([this, state = m_powerReading] {
++    const auto reading = state->reader.read();
++    DeferredCall::callLater([this, state = std::weak_ptr(state), reading] {
++      // The tab lives as long as the control center; a state that is gone or replaced means it was hidden meanwhile.
++      const auto current = state.lock();
++      if (current == nullptr) {
++        return;
++      }
++      current->busy = false;
++      if (current == m_powerReading) {
++        powerMeasured(reading);
++      }
++    });
++  }).detach();
++}
++
++void PowerTab::powerMeasured(const SystemPowerReader::Reading& reading) {
++  const UPowerDeviceInfo* battery = m_upower->defaultSystemBattery();
++  if (battery == nullptr) {
++    return;
++  }
++  const std::filesystem::path dir = std::filesystem::path("/sys/class/power_supply") / battery->nativePath;
++  const auto read = [&dir](const char* name) {
++    std::ifstream in(dir / name);
++    double value = 0.0;
++    return in >> value ? std::abs(value) / 1e6 : 0.0;
++  };
++  const double now = read("current_now") * read("voltage_now");
++  const auto before = m_systemPower;
++  m_systemPower = m_powerMeter->add(
++      {.at = reading.at,
++       .joules = reading.joules,
++       .gpu = reading.gpu,
++       .battery = now > 0.0 ? now : battery->state.energyRate,
++       .direction = m_upower->batteryFlow().direction,
++       .onBattery = m_upower->state().onBattery}
++  );
++  const auto shown = [](const std::optional<SystemPower>& power) { return power ? std::round(power->watts) : -1.0; };
++  if (shown(before) != shown(m_systemPower)) {
++    PanelManager::instance().refresh();
++  }
++}
++
+ void PowerTab::onClose() {
++  setActive(false);
+   m_root = nullptr;
+   m_statusCard = nullptr;
+   m_statusGlyph = nullptr;
+@@ -686,9 +768,30 @@ void PowerTab::syncBatteryStatus() {
+   }
+ 
+   if (m_rateRow != nullptr) {
+-    m_rateRow->setVisible(!view.watts.empty());
+-    if (!view.watts.empty() && m_rateLabel != nullptr) {
+-      m_rateLabel->setText(view.watts);
++    // galaxybook6: "System ~34 W, Battery +22 W"; on battery only what the laptop uses.
++    std::string text = view.watts;
++    if (battery != nullptr && battery->isLaptopBattery()) {
++      const auto system = m_systemPower ? m_systemPower
++          : state.onBattery && state.energyRate > 0.0
++          ? std::optional(SystemPower{.watts = state.energyRate})
++          : std::nullopt;
++      const std::string systemText = system ? i18n::tr(
++                                                  "control-center.power.system-watts", "watts",
++                                                  std::format("{}{:.0F}", system->estimated ? "~" : "", system->watts)
++                                              )
++                                            : std::string{};
++      if (state.onBattery) {
++        text = systemText;
++      } else {
++        text = view.watts.empty() ? std::string{} : i18n::tr("control-center.power.battery-watts", "watts", view.watts);
++        if (!systemText.empty()) {
++          text = text.empty() ? systemText : systemText + ", " + text;
++        }
++      }
++    }
++    m_rateRow->setVisible(!text.empty());
++    if (!text.empty() && m_rateLabel != nullptr) {
++      m_rateLabel->setText(text);
+     }
+   }
+ }
+diff --git a/src/shell/control_center/tabs/power_tab.h b/src/shell/control_center/tabs/power_tab.h
+index 2db1e08..734950d 100644
+--- a/src/shell/control_center/tabs/power_tab.h
++++ b/src/shell/control_center/tabs/power_tab.h
+@@ -1,8 +1,12 @@
+ #pragma once
+ 
++#include "core/timer_manager.h"
+ #include "shell/control_center/tab.h"
++#include "system/system_power.h"
+ 
+ #include <cstdint>
++#include <memory>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -24,6 +28,7 @@ public:
+ 
+   std::unique_ptr<Flex> create() override;
+   void onClose() override;
++  void setActive(bool active) override;
+ 
+ private:
+   friend class PowerTabTestAccess;
+@@ -59,6 +64,8 @@ private:
+   void buildPeripheralsCard(Flex& root, float scale);
+ 
+   void syncBatteryStatus();
++  void measurePower(); // galaxybook6
++  void powerMeasured(const SystemPowerReader::Reading& reading);
+   void rebuildChargeLimits();
+   void syncPowerProfiles();
+   void syncBatteryHealth();
+@@ -80,6 +87,17 @@ private:
+   Flex* m_rateRow = nullptr;
+   Label* m_rateLabel = nullptr;
+ 
++  // galaxybook6: what the laptop itself uses, measured only while this tab is on the screen
++  struct PowerReading {
++    SystemPowerReader reader;
++    bool busy = false; // main thread only
++  };
++  std::shared_ptr<PowerReading> m_powerReading; // empty while the tab is hidden
++  std::optional<SystemPowerMeter> m_powerMeter;
++  std::optional<SystemPower> m_systemPower;
++  double m_savedRest = 0.0;
++  Timer m_powerTimer;
++
+   // Battery charging limits
+   Flex* m_chargingCard = nullptr;
+   Flex* m_chargingList = nullptr;
+diff --git a/src/system/system_power.cpp b/src/system/system_power.cpp
+new file mode 100644
+index 0000000..0de0d13
+--- /dev/null
++++ b/src/system/system_power.cpp
+@@ -0,0 +1,158 @@
++#include "system/system_power.h"
++
++#include <array>
++#include <cerrno>
++#include <cstdio>
++#include <cstdlib>
++#include <ctime>
++#include <filesystem>
++#include <fstream>
++#include <string>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <sys/un.h>
++#include <system_error>
++#include <unistd.h>
++
++namespace {
++
++  constexpr const char* kSocket = "/run/galaxybook6-power.sock"; // energy counters, rounded, see galaxybook6-power
++  constexpr double kGpuPause = 30.0;                             // asking more often would keep the GPU awake
++
++  double bootSeconds() {
++    timespec now{};
++    clock_gettime(CLOCK_BOOTTIME, &now);
++    return static_cast<double>(now.tv_sec) + (static_cast<double>(now.tv_nsec) / 1e9);
++  }
++
++  enum class Gpu { None, Asleep, Awake };
++
++  // power/runtime_status is answered by the PM core: looking at it never wakes the card.
++  Gpu nvidiaState() {
++    std::error_code ec;
++    Gpu found = Gpu::None;
++    for (const auto& entry : std::filesystem::directory_iterator("/sys/bus/pci/devices", ec)) {
++      const auto word = [&entry](const char* name) {
++        std::ifstream in(entry.path() / name);
++        std::string value;
++        in >> value;
++        return value;
++      };
++      if (word("vendor") != "0x10de" || !word("class").starts_with("0x03")) {
++        continue;
++      }
++      if (word("power/runtime_status") == "active") {
++        return Gpu::Awake;
++      }
++      found = Gpu::Asleep;
++    }
++    return found;
++  }
++
++  std::optional<double> askGpu() {
++    FILE* pipe = popen("exec timeout 3 nvidia-smi --query-gpu=power.draw --format=csv,noheader,nounits 2>/dev/null", "re");
++    if (pipe == nullptr) {
++      return std::nullopt;
++    }
++    std::array<char, 64> line{};
++    double sum = 0.0;
++    bool any = false;
++    while (std::fgets(line.data(), line.size(), pipe) != nullptr) {
++      char* end = nullptr;
++      const double value = std::strtod(line.data(), &end);
++      if (end != line.data() && value >= 0.0 && value < 1000.0) {
++        sum += value;
++        any = true;
++      }
++    }
++    pclose(pipe);
++    return any ? std::optional(sum) : std::nullopt;
++  }
++
++  std::filesystem::path restFile() {
++    const char* state = std::getenv("XDG_STATE_HOME");
++    const char* home = std::getenv("HOME");
++    const std::filesystem::path base = state != nullptr && *state != '\0' ? std::filesystem::path(state)
++                                                                          : std::filesystem::path(home != nullptr ? home : "") / ".local/state";
++    return base / "noctalia" / "galaxybook6-rest-watts";
++  }
++
++} // namespace
++
++SystemPowerReader::~SystemPowerReader() {
++  if (m_socket >= 0) {
++    close(m_socket);
++  }
++}
++
++// One connection for as long as the tab is open: a line in, the counter out.
++std::optional<double> SystemPowerReader::readJoules() {
++  if (m_socket < 0) {
++    m_socket = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    const timeval limit{.tv_sec = 1, .tv_usec = 0};
++    setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
++    sockaddr_un address{};
++    address.sun_family = AF_UNIX;
++    std::snprintf(address.sun_path, sizeof(address.sun_path), "%s", kSocket);
++    if (connect(m_socket, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
++      if (m_socket >= 0) {
++        close(m_socket);
++      }
++      m_socket = -1;
++      return std::nullopt;
++    }
++  }
++  std::string text;
++  if (send(m_socket, "\n", 1, MSG_NOSIGNAL) == 1) {
++    std::array<char, 64> buffer{};
++    while (text.size() < 256 && !text.ends_with('\n')) {
++      const ssize_t got = recv(m_socket, buffer.data(), buffer.size(), 0);
++      if (got < 0 && errno == EINTR) {
++        continue;
++      }
++      if (got <= 0) {
++        break;
++      }
++      text.append(buffer.data(), static_cast<std::size_t>(got));
++    }
++  }
++  const double value = std::strtod(text.c_str(), nullptr);
++  if (!text.ends_with('\n') || value <= 0.0) { // no answer: start over with a new connection next time
++    close(m_socket);
++    m_socket = -1;
++    return std::nullopt;
++  }
++  return value;
++}
++
++SystemPowerReader::Reading SystemPowerReader::read() {
++  Reading reading;
++  if (nvidiaState() == Gpu::Awake) {
++    const double now = bootSeconds();
++    if (now - m_gpuAskedAt >= kGpuPause) {
++      m_gpuAskedAt = now;
++      m_gpuWatts = askGpu();
++    }
++    reading.gpu = m_gpuWatts;
++  } else {
++    m_gpuAskedAt = -1e9;
++    m_gpuWatts.reset();
++    reading.gpu = 0.0;
++  }
++  reading.joules = readJoules();
++  reading.at = bootSeconds();
++  return reading;
++}
++
++double SystemPowerReader::loadRest() {
++  std::ifstream in(restFile());
++  double value = 0.0;
++  return in >> value ? value : SystemPowerMeter::kRest;
++}
++
++void SystemPowerReader::saveRest(double watts) {
++  const auto file = restFile();
++  std::error_code ec;
++  std::filesystem::create_directories(file.parent_path(), ec);
++  std::ofstream(file) << watts << '\n';
++}
+diff --git a/src/system/system_power.h b/src/system/system_power.h
+new file mode 100644
+index 0000000..5733f2c
+--- /dev/null
++++ b/src/system/system_power.h
+@@ -0,0 +1,129 @@
++#pragma once
++
++// galaxybook6: how many watts the laptop itself uses.
++//
++// On battery that is exactly what leaves the battery. On mains no sensor tells it (no RAPL psys, and the USB-C
++// controller knows only the contract with the charger), so it is added up: processor and memory (RAPL), NVIDIA GPU
++// if it is awake anyway, and the rest (screen, drives, radios). The rest is learned while on battery.
++
++#include <algorithm>
++#include <cmath>
++#include <deque>
++#include <optional>
++
++struct SystemPower {
++  double watts = 0.0;
++  bool estimated = false;
++
++  bool operator==(const SystemPower&) const = default;
++};
++
++class SystemPowerMeter {
++public:
++  struct Sample {
++    double at = 0.0;                // seconds, a clock that keeps running during sleep
++    std::optional<double> joules;   // processor and memory, a growing counter
++    std::optional<double> gpu;      // watts, 0 = asleep, empty = awake but unknown
++    double battery = 0.0;           // watts, magnitude
++    int direction = 0;              // on mains: +1 into the battery, -1 out of it
++    bool onBattery = false;
++  };
++
++  static constexpr double kKeep = 6.0;      // seconds to average over
++  static constexpr double kGap = 10.0;      // a hole in the samples: closed panel or sleep
++  static constexpr double kMinSpan = 0.8;
++  static constexpr double kLearnSpan = 3.5;
++  static constexpr double kRest = 7.0;      // before anything was learned
++  static constexpr double kRestMin = 1.0;
++  static constexpr double kRestMax = 40.0;
++
++  explicit SystemPowerMeter(double rest = kRest) { setRest(rest); }
++
++  [[nodiscard]] double rest() const { return m_rest; }
++  void setRest(double rest) { m_rest = std::isfinite(rest) ? std::clamp(rest, kRestMin, kRestMax) : kRest; }
++
++  std::optional<SystemPower> add(const Sample& next) {
++    if (!m_samples.empty()) {
++      const Sample& last = m_samples.back();
++      if (next.at - last.at > kGap || next.at <= last.at || next.onBattery != last.onBattery
++          || (next.joules && last.joules && *next.joules < *last.joules)) {
++        m_samples.clear();
++      }
++    }
++    m_samples.push_back(next);
++    while (m_samples.size() > 2 && next.at - m_samples[1].at >= kKeep) {
++      m_samples.pop_front();
++    }
++
++    const std::optional<double> chip = chipWatts();
++    if (next.onBattery) {
++      double sum = 0.0;
++      bool asleep = true;
++      for (const Sample& sample : m_samples) {
++        sum += sample.battery;
++        asleep = asleep && sample.gpu == 0.0;
++      }
++      const double mean = sum / static_cast<double>(m_samples.size());
++      if (chip && asleep && mean > 0.0 && next.at - m_samples.front().at >= kLearnSpan) {
++        const double seen = mean - *chip;
++        if (seen >= kRestMin && seen <= kRestMax) {
++          setRest(m_rest + ((seen - m_rest) * 0.2));
++        }
++      }
++      return next.battery > 0.0 ? std::optional(SystemPower{.watts = next.battery}) : std::nullopt;
++    }
++
++    if (!chip || !next.gpu) {
++      return std::nullopt;
++    }
++    double watts = *chip + *next.gpu + m_rest;
++    if (next.direction < 0) { // the laptop takes at least what the battery gives
++      watts = std::max(watts, next.battery);
++    }
++    return SystemPower{.watts = watts, .estimated = true};
++  }
++
++private:
++  [[nodiscard]] std::optional<double> chipWatts() const {
++    if (m_samples.size() < 2) {
++      return std::nullopt;
++    }
++    const Sample& first = m_samples.front();
++    const Sample& last = m_samples.back();
++    if (!first.joules || !last.joules || last.at - first.at < kMinSpan) {
++      return std::nullopt;
++    }
++    return (*last.joules - *first.joules) / (last.at - first.at);
++  }
++
++  std::deque<Sample> m_samples;
++  double m_rest = kRest;
++};
++
++// Runs while Super+X shows the power tab. Reading happens on its own thread.
++class SystemPowerReader {
++public:
++  struct Reading {
++    double at = 0.0;
++    std::optional<double> joules;
++    std::optional<double> gpu;
++  };
++
++  SystemPowerReader() = default;
++  ~SystemPowerReader();
++  SystemPowerReader(const SystemPowerReader&) = delete;
++  SystemPowerReader& operator=(const SystemPowerReader&) = delete;
++
++  // Blocks for some milliseconds, up to a few seconds if the GPU does not answer.
++  Reading read();
++
++  static double loadRest();
++  static void saveRest(double watts);
++
++private:
++  std::optional<double> readJoules();
++
++  int m_socket = -1;
++  double m_gpuAskedAt = -1e9;
++  std::optional<double> m_gpuWatts;
++};

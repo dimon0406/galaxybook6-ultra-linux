@@ -6,7 +6,7 @@
 pkgname=noctalia-galaxybook6
 _pkgname=noctalia
 pkgver=5.8.0
-pkgrel=18
+pkgrel=20
 pkgdesc='Noctalia with Galaxy Book patches (workspace overview, Commands tab, lock and power button fixes)'
 arch=('x86_64')
 url='https://github.com/noctalia-dev/noctalia'
@@ -69,7 +69,7 @@ prepare() {
 	cd "${_pkgname}-${pkgver}"
 	for p in "${startdir}"/patches/*.patch; do
 		echo "  patch: ${p##*/}"
-		patch -Np1 -i "$p"
+		patch -Np1 --no-backup-if-mismatch -i "$p"
 	done
 }
 
@@ -91,4 +91,10 @@ package() {
 
 	install -Dm 644 "${_pkgname}-${pkgver}/LICENSE" "${pkgdir}/usr/share/licenses/${_pkgname}/LICENSE"
 	install -Dm 644 "${_pkgname}-${pkgver}/README.md" "${pkgdir}/usr/share/doc/${_pkgname}/README.md"
+
+	# System ~N W in the Power tab: root reads the energy counters of the processor, only while the tab asks
+	install -Dm 755 "${startdir}/power/galaxybook6-power" "${pkgdir}/usr/lib/galaxybook6-power"
+	install -Dm 644 "${startdir}"/power/galaxybook6-power{.socket,@.service} -t "${pkgdir}/usr/lib/systemd/system"
+	install -d "${pkgdir}/usr/lib/systemd/system/sockets.target.wants"
+	ln -s ../galaxybook6-power.socket "${pkgdir}/usr/lib/systemd/system/sockets.target.wants/"
 }

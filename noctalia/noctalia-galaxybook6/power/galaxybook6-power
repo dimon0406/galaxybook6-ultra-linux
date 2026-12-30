@@ -1,0 +1,15 @@
+#!/bin/sh
+# Energy used by the processor package and the memory since boot, in joules, for "System ~34 W" in Super+X.
+# One process per connection: every line that comes in is answered with the counter.
+# The kernel gives these counters only to root, because fine readings can leak secrets (CVE-2020-8694).
+# So the answer is rounded to half a joule and comes at most about three times a second.
+while read -r _; do
+    sum=0
+    for d in /sys/class/powercap/intel-rapl:0 /sys/class/powercap/intel-rapl:0:*; do
+        read -r name < "$d/name" || continue
+        case $name in package-0|dram) read -r uj < "$d/energy_uj" && sum=$((sum + uj)) ;; esac
+    done 2>/dev/null
+    half=$((sum / 500000))
+    echo "$((half / 2)).$((half % 2 * 5))" || exit 0
+    sleep 0.3
+done

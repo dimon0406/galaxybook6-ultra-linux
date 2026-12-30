@@ -24,3 +24,10 @@ While the patched package is installed, updates of the package `noctalia` do not
 | 0017 | power button and lid: locks at once, without the animation |
 | 0018, 0019, 0020 | workspace overview with live windows and a strip of hidden ones, follows 3 fingers (needs [hyprland](../hyprland)) |
 | 0021 | one command that closes every overlay |
+| 0022, 0024 | battery: watts with a sign and the time left, measured by the charge counter; while charging the time up to your charge limit ("until 80%", "until full" at 100), and a new limit counts at once |
+| 0023 | Power tab: how much the whole laptop uses ("System ~34 W") next to what goes into or out of the battery |
+
+**System watts.** On battery this is simply the battery. On the charger it is the energy counter of the processor and memory, plus
+the NVIDIA card while it is awake (it is not woken for this), plus the rest of the laptop, which is learnt while you are on
+battery. Only root may read that counter, because fine readings can leak secrets, so the package has a small service,
+`galaxybook6-power.socket`: it runs only while the tab is open and gives a rounded number.

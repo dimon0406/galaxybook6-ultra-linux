@@ -1,0 +1,595 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 05:44:02 +0000
+Subject: [PATCH] Battery: signed watts and time up to the charge limit,
+ measured by the charge counter; brightness mark says old value and source
+
+---
+ assets/translations/en.json                   |  2 +
+ assets/translations/ru.json                   |  2 +
+ src/app/application_services.cpp              |  3 +
+ src/dbus/upower/battery_flow.h                | 84 ++++++++++++++++
+ src/dbus/upower/upower_service.cpp            | 97 +++++++++++++++++++
+ src/dbus/upower/upower_service.h              | 23 +++++
+ src/shell/bar/widgets/battery_widget.cpp      | 32 +++---
+ src/shell/bar/widgets/battery_widget.h        |  1 +
+ src/shell/control_center/tabs/monitor_tab.cpp |  2 +-
+ src/shell/control_center/tabs/power_tab.cpp   | 31 ++++--
+ src/system/brightness_service.cpp             | 12 ++-
+ src/system/brightness_service.h               |  2 +-
+ 12 files changed, 262 insertions(+), 29 deletions(-)
+ create mode 100644 src/dbus/upower/battery_flow.h
+
+diff --git a/assets/translations/en.json b/assets/translations/en.json
+index 0b1797a..9c55974 100644
+--- a/assets/translations/en.json
++++ b/assets/translations/en.json
+@@ -530,6 +530,7 @@
+       "power-profile": "Power Profile",
+       "time-to-empty": "{time} remaining",
+       "time-to-full": "{time} until full",
++      "time-to-limit": "{time} until {limit} %",
+       "unknown-device": "Unknown device"
+     },
+     "screen-time": {
+@@ -1161,6 +1162,7 @@
+         "status": "Status",
+         "time-left": "Time Left",
+         "time-to-full": "Time to Full",
++        "time-to-limit": "Time to {limit} %",
+         "unknown-device": "Unknown Device"
+       }
+     },
+diff --git a/assets/translations/ru.json b/assets/translations/ru.json
+index e366dcc..676b860 100644
+--- a/assets/translations/ru.json
++++ b/assets/translations/ru.json
+@@ -530,6 +530,7 @@
+       "power-profile": "Режим питания",
+       "time-to-empty": "Осталось {time}",
+       "time-to-full": "Осталось до полной зарядки: {time}",
++      "time-to-limit": "До {limit} %: {time}",
+       "unknown-device": "Неизвестное устройство"
+     },
+     "screen-time": {
+@@ -1160,6 +1161,7 @@
+         "status": "Статус",
+         "time-left": "Оставшееся время",
+         "time-to-full": "До полной зарядки",
++        "time-to-limit": "До {limit} %",
+         "unknown-device": "Неизвестное устройство"
+       }
+     },
+diff --git a/src/app/application_services.cpp b/src/app/application_services.cpp
+index 8abc44f..bc447f7 100644
+--- a/src/app/application_services.cpp
++++ b/src/app/application_services.cpp
+@@ -1407,6 +1407,9 @@ void Application::initSystemBusServices() {
+       m_prevBatteryPeripheralPathForEvents = m_upowerService->statePeripheralPath();
+       m_batteryWarningMonitor.evaluate(m_configService.config().battery, *m_upowerService, m_notificationManager);
+       m_upowerService->setChangeCallback([this, shouldRefreshControlCenter](const UPowerChange& change) {
++        if (change.origin == UPowerService::ChangeOrigin::Flow) { // galaxybook6
++          m_bar.refresh();
++        }
+         if (change.origin != UPowerService::ChangeOrigin::DeviceState) {
+           if (shouldRefreshControlCenter()) {
+             m_panelManager.refresh();
+diff --git a/src/dbus/upower/battery_flow.h b/src/dbus/upower/battery_flow.h
+new file mode 100644
+index 0000000..e1422ac
+--- /dev/null
++++ b/src/dbus/upower/battery_flow.h
+@@ -0,0 +1,84 @@
++#pragma once
++
++// galaxybook6: which way the current of the laptop battery flows while a charger is connected.
++//
++// The firmware reports "Charging" as soon as a charger is there, and its current has no sign, although under load
++// the battery may well be feeding the laptop. The only thing that tells the truth is the charge counter: it goes up
++// or down. It moves in steps (about 4 mAh every 4 seconds), so the direction is taken over 20-30 seconds.
++
++#include <cstdint>
++#include <deque>
++#include <optional>
++
++struct BatteryFlow {
++  int direction = 0;           // +1 into the battery, -1 out of it, 0 = no flow, or not known yet
++  bool known = false;          // the counter has been watched long enough
++  double watts = 0.0;          // magnitude, from the battery's own current and voltage
++  std::int64_t timeToStop = 0; // seconds until the charge limit; only while the charge grows
++
++  bool operator==(const BatteryFlow&) const = default;
++};
++
++class BatteryFlowMeter {
++public:
++  struct Sample {
++    double at = 0.0;       // seconds, a clock that keeps running during sleep
++    double charge = 0.0;   // Ah
++    double current = 0.0;  // A, magnitude
++    double voltage = 0.0;  // V
++  };
++
++  static constexpr double kWindow = 20.0;  // the shortest watch that gives an answer
++  static constexpr double kKeep = 60.0;    // a trickle needs a longer look back
++  static constexpr double kGap = 15.0;     // a hole in the samples: the laptop slept
++  static constexpr double kIdleWatts = 0.5;
++
++  void reset() { m_samples.clear(); }
++
++  // full: Ah at 100 %, limit: percent at which charging stops.
++  BatteryFlow add(const Sample& next, double full, double limit) {
++    if (!m_samples.empty() && (next.at - m_samples.back().at > kGap || next.at < m_samples.back().at)) {
++      m_samples.clear();
++    }
++    m_samples.push_back(next);
++    while (next.at - m_samples.front().at > kKeep) {
++      m_samples.pop_front();
++    }
++
++    BatteryFlow flow{.watts = next.current * next.voltage};
++    double sum = 0.0;
++    int count = 0;
++    for (auto it = m_samples.rbegin(); it != m_samples.rend(); ++it) {
++      const double age = next.at - it->at;
++      if (age <= kWindow) {
++        sum += it->current;
++        ++count;
++      }
++      if (age < kWindow) {
++        continue;
++      }
++      flow.known = true;
++      const double delta = next.charge - it->charge;
++      if (delta > kStep || delta < -kStep) {
++        flow.direction = delta > 0.0 ? 1 : -1;
++        break;
++      }
++    }
++    if (flow.watts < kIdleWatts) { // nothing flows: whatever the counter did before is over
++      flow.known = true;
++      flow.direction = 0;
++      flow.watts = 0.0;
++    }
++
++    const double current = count > 0 ? sum / count : 0.0;
++    const double left = (full * limit / 100.0) - next.charge;
++    if (flow.direction > 0 && current > 0.0 && left > 0.0) {
++      flow.timeToStop = static_cast<std::int64_t>(left / current * 3600.0);
++    }
++    return flow;
++  }
++
++private:
++  static constexpr double kStep = 0.0005; // the counter's own unit is 1 mAh
++  std::deque<Sample> m_samples;
++};
+diff --git a/src/dbus/upower/upower_service.cpp b/src/dbus/upower/upower_service.cpp
+index 62a918e..55465e0 100644
+--- a/src/dbus/upower/upower_service.cpp
++++ b/src/dbus/upower/upower_service.cpp
+@@ -10,6 +10,10 @@
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
++#include <ctime>
++#include <filesystem>
++#include <format>
++#include <fstream>
+ #include <map>
+ #include <sdbus-c++/IProxy.h>
+ #include <sdbus-c++/Types.h>
+@@ -289,6 +293,39 @@ bool UPowerChargeLimitState::hasRestrictiveThreshold() const {
+       || (effectiveEnd.has_value() && *effectiveEnd < 100U);
+ }
+ 
++std::optional<std::uint32_t> UPowerDeviceInfo::chargeStop() const {
++  const auto& end = chargeLimit.effectiveEnd;
++  return end.has_value() && *end > 0U && *end < 100U ? end : std::nullopt;
++}
++
++BatteryChargeView batteryChargeView(const UPowerDeviceInfo& battery, bool onBattery, const BatteryFlow& flow) {
++  const UPowerState& state = battery.state;
++  BatteryChargeView view{.label = batteryStateLabel(state.state), .limit = battery.chargeStop()};
++  if (!battery.isLaptopBattery()) {
++    view.timeToStop = state.state == BatteryState::Charging ? state.timeToFull : 0;
++    view.watts = state.energyRate > 0.0 ? std::format("{:.1F} W", state.energyRate) : std::string{};
++    return view;
++  }
++
++  if (onBattery) {
++    view.watts = state.energyRate > 0.0 ? std::format("-{:.0F} W", state.energyRate) : std::string{};
++    return view;
++  }
++
++  // A charger is connected: always "Charging". The signed watts tell what really happens.
++  view.label = batteryStateLabel(BatteryState::Charging);
++  view.timeToStop = flow.timeToStop;
++  const double watts = std::round(flow.watts);
++  if (watts < 1.0) {
++    view.watts = "0 W";
++  } else {
++    // Without a sign while the direction is still being watched.
++    const char* sign = !flow.known || flow.direction == 0 ? "" : (flow.direction > 0 ? "+" : "-");
++    view.watts = std::format("{}{:.0F} W", sign, watts);
++  }
++  return view;
++}
++
+ bool UPowerDeviceInfo::sameCatalogEntry(const UPowerDeviceInfo& other) const {
+   return path == other.path
+       && nativePath == other.nativePath
+@@ -341,6 +378,7 @@ UPowerService::UPowerService(SystemBus& bus) : m_bus(bus) {
+   }
+ 
+   rescanDevices();
++  syncFlowTimer();
+ 
+   if (m_state.isPresent) {
+     kLog.info(
+@@ -780,6 +818,63 @@ void UPowerService::refreshDisplayDeviceProxy() {
+   }
+ }
+ 
++// galaxybook6: the counter is watched only while a charger is connected. On battery the direction is plain, and
++// waking the embedded controller for it would cost power.
++void UPowerService::syncFlowTimer() {
++  const bool wanted = m_dummyDevice == std::nullopt && m_state.isPresent && !m_state.onBattery
++      && m_statePeripheralPath.empty();
++  if (wanted == m_flowTimer.active()) {
++    return;
++  }
++  m_flowMeter.reset();
++  m_flow = {};
++  if (!wanted) {
++    m_flowTimer.stop();
++    return;
++  }
++  readFlow();
++  m_flowTimer.startRepeating(std::chrono::seconds(5), [this] {
++    const BatteryFlow before = m_flow;
++    readFlow();
++    const auto minutes = [](std::int64_t seconds) { return seconds / 60; };
++    if (m_changeCallback
++        && (before.direction != m_flow.direction
++            || before.known != m_flow.known
++            || std::round(before.watts) != std::round(m_flow.watts)
++            || minutes(before.timeToStop) != minutes(m_flow.timeToStop))) {
++      m_changeCallback(UPowerChange{.origin = ChangeOrigin::Flow});
++    }
++  });
++}
++
++void UPowerService::readFlow() {
++  const UPowerDeviceInfo* battery = defaultSystemBattery();
++  if (battery == nullptr) {
++    m_flow = {};
++    return;
++  }
++  const std::filesystem::path dir = std::filesystem::path("/sys/class/power_supply") / battery->nativePath;
++  const auto read = [&dir](const char* name) {
++    std::ifstream in(dir / name);
++    double value = 0.0;
++    return in >> value ? value / 1e6 : 0.0;
++  };
++  timespec now{};
++  clock_gettime(CLOCK_BOOTTIME, &now);
++  const double full = read("charge_full");
++  if (full <= 0.0) {
++    m_flow = {}; // a battery that counts watt-hours: no Galaxy Book, nothing to say
++    return;
++  }
++  m_flow = m_flowMeter.add(
++      {.at = static_cast<double>(now.tv_sec) + (static_cast<double>(now.tv_nsec) / 1e9),
++       .charge = read("charge_now"),
++       .current = std::abs(read("current_now")),
++       .voltage = read("voltage_now")},
++      full, static_cast<double>(battery->chargeStop().value_or(100U))
++  );
++}
++
+ bool UPowerService::refreshDefaultState() {
+   auto next = readDefaultState();
+   if (next.state == m_state && next.peripheralPath == m_statePeripheralPath) {
+@@ -788,6 +883,7 @@ bool UPowerService::refreshDefaultState() {
+ 
+   m_state = next.state;
+   m_statePeripheralPath = std::move(next.peripheralPath);
++  syncFlowTimer();
+   if (m_changeCallback) {
+     m_changeCallback(UPowerChange{.origin = ChangeOrigin::DeviceState});
+   }
+@@ -848,6 +944,7 @@ void UPowerService::emitChangedIfNeeded(bool devicesChanged, bool chargeLimitCha
+   auto next = readDefaultState();
+   m_state = next.state;
+   m_statePeripheralPath = std::move(next.peripheralPath);
++  syncFlowTimer();
+   if (m_changeCallback) {
+     m_changeCallback(UPowerChange{.origin = ChangeOrigin::DeviceState, .deviceCatalogChanged = deviceCatalogChanged});
+   }
+diff --git a/src/dbus/upower/upower_service.h b/src/dbus/upower/upower_service.h
+index 8d1eeb6..9ff838e 100644
+--- a/src/dbus/upower/upower_service.h
++++ b/src/dbus/upower/upower_service.h
+@@ -1,5 +1,8 @@
+ #pragma once
+ 
++#include "core/timer_manager.h"
++#include "dbus/upower/battery_flow.h"
++
+ #include <cstdint>
+ #include <functional>
+ #include <memory>
+@@ -133,11 +136,24 @@ struct UPowerDeviceInfo {
+   // vendor design value. Empty when the device reports no usable capacity pair.
+   std::optional<double> healthPercent() const;
+   bool sameCatalogEntry(const UPowerDeviceInfo& other) const;
++  // galaxybook6: the percentage at which the kernel stops charging (1..99), or empty without a limit.
++  std::optional<std::uint32_t> chargeStop() const;
++};
++
++// galaxybook6: what to tell the user about the laptop battery while a charge limit is set.
++struct BatteryChargeView {
++  std::string label;            // with a charger connected always "Charging"
++  std::string watts;            // "+9 W" into the battery, "-44 W" out of it; empty = nothing to show
++  std::int64_t timeToStop = 0;  // seconds until the limit (or until full without one); 0 = nothing to show
++  std::optional<std::uint32_t> limit;
+ };
+ 
++BatteryChargeView batteryChargeView(const UPowerDeviceInfo& battery, bool onBattery, const BatteryFlow& flow);
++
+ enum class UPowerChangeOrigin : std::uint8_t {
+   DeviceState,
+   ChargeLimit,
++  Flow, // galaxybook6: only batteryFlow() changed
+ };
+ 
+ struct UPowerChange {
+@@ -159,6 +175,8 @@ public:
+   void refresh();
+ 
+   const UPowerState& state() const noexcept { return m_state; }
++  // galaxybook6: measured flow of the system battery; empty on battery power.
++  const BatteryFlow& batteryFlow() const noexcept { return m_flow; }
+   // Object path of the peripheral battery backing state() on machines without a system battery;
+   // empty when state() follows the system battery or no battery at all.
+   const std::string& statePeripheralPath() const noexcept { return m_statePeripheralPath; }
+@@ -206,6 +224,8 @@ private:
+   readDeviceInfo(std::string path, sdbus::IProxy& proxy, std::optional<bool>& chargeThresholdMethodAvailable) const;
+   void refreshDisplayDeviceProxy();
+   bool refreshDefaultState();
++  void syncFlowTimer(); // galaxybook6
++  void readFlow();
+   void emitChangedIfNeeded(bool devicesChanged, bool chargeLimitChanged = false, bool deviceCatalogChanged = false);
+   void emitControlOperationChanged();
+   void invalidateChargeThresholdRequest(std::string_view devicePath);
+@@ -224,6 +244,9 @@ private:
+   UPowerState m_state;
+   std::string m_statePeripheralPath;
+   ChangeCallback m_changeCallback;
++  BatteryFlowMeter m_flowMeter;
++  BatteryFlow m_flow;
++  Timer m_flowTimer;
+   std::shared_ptr<int> m_lifetimeToken = std::make_shared<int>(0);
+   std::uint64_t m_nextChargeThresholdRequestId = 1;
+ };
+diff --git a/src/shell/bar/widgets/battery_widget.cpp b/src/shell/bar/widgets/battery_widget.cpp
+index 88fc849..7bd8204 100644
+--- a/src/shell/bar/widgets/battery_widget.cpp
++++ b/src/shell/bar/widgets/battery_widget.cpp
+@@ -13,7 +13,6 @@
+ #include <cmath>
+ #include <format>
+ #include <optional>
+-#include <sstream>
+ #include <string>
+ #include <utility>
+ 
+@@ -413,7 +412,10 @@ void BatteryWidget::syncState(Renderer& renderer) {
+     return;
+   }
+ 
+-  const auto s = m_upower->stateForDevice(m_deviceSelector);
++  auto s = m_upower->stateForDevice(m_deviceSelector);
++  if (!m_upower->state().onBattery && m_upower->statePeripheralPath().empty() && s == m_upower->state()) {
++    s.timeToFull = m_upower->batteryFlow().timeToStop; // galaxybook6: up to the charge limit, only while it charges
++  }
+ 
+   const auto now = std::chrono::steady_clock::now();
+   const bool forceTimeRefresh = (m_lastTooltipRefreshTime == std::chrono::steady_clock::time_point{})
+@@ -424,6 +426,7 @@ void BatteryWidget::syncState(Renderer& renderer) {
+       && s.isPresent == m_lastPresent
+       && s.energyRate == m_lastEnergyRate
+       && s.timeToEmpty == m_lastTimeToEmpty
++      && m_upower->batteryFlow() == m_lastFlow
+       && m_isVertical == m_lastVertical
+       && !forceTimeRefresh) {
+     return;
+@@ -434,6 +437,7 @@ void BatteryWidget::syncState(Renderer& renderer) {
+   m_lastPresent = s.isPresent;
+   m_lastEnergyRate = s.energyRate;
+   m_lastTimeToEmpty = s.timeToEmpty;
++  m_lastFlow = m_upower->batteryFlow();
+   m_lastVertical = m_isVertical;
+   m_lastTooltipRefreshTime = now;
+ 
+@@ -555,22 +559,24 @@ void BatteryWidget::syncState(Renderer& renderer) {
+       rows.push_back({std::move(name), std::to_string(dp) + "%"});
+ 
+       if (dev.isLaptopBattery()) {
+-        rows.push_back({i18n::tr("power.battery.tooltip.status"), batteryStateLabel(dev.state.state)});
++        const BatteryChargeView view = batteryChargeView(dev, m_upower->state().onBattery, m_upower->batteryFlow()); // galaxybook6
++        rows.push_back({i18n::tr("power.battery.tooltip.status"), view.label});
+ 
+-        if (dev.state.timeToEmpty > 0) {
++        if (m_upower->state().onBattery && dev.state.timeToEmpty > 0) {
+           auto dur = formatDuration(std::chrono::seconds(dev.state.timeToEmpty));
+           rows.push_back({i18n::tr("power.battery.tooltip.time-left"), std::move(dur)});
+-        } else if (dev.state.timeToFull > 0) {
+-          auto dur = formatDuration(std::chrono::seconds(dev.state.timeToFull));
+-          rows.push_back({i18n::tr("power.battery.tooltip.time-to-full"), std::move(dur)});
++        } else if (view.timeToStop > 0) {
++          auto dur = formatDuration(std::chrono::seconds(view.timeToStop));
++          rows.push_back(
++              {view.limit.has_value()
++                   ? i18n::tr("power.battery.tooltip.time-to-limit", "limit", static_cast<int>(*view.limit))
++                   : i18n::tr("power.battery.tooltip.time-to-full"),
++               std::move(dur)}
++          );
+         }
+ 
+-        if (dev.state.energyRate > 0.0) {
+-          std::ostringstream oss;
+-          oss << std::fixed;
+-          oss.precision(1);
+-          oss << dev.state.energyRate << " W";
+-          rows.push_back({i18n::tr("power.battery.tooltip.rate"), oss.str()});
++        if (!view.watts.empty()) {
++          rows.push_back({i18n::tr("power.battery.tooltip.rate"), view.watts});
+         }
+ 
+         if (const std::optional<double> health = dev.healthPercent()) {
+diff --git a/src/shell/bar/widgets/battery_widget.h b/src/shell/bar/widgets/battery_widget.h
+index d4a137b..8d9fd31 100644
+--- a/src/shell/bar/widgets/battery_widget.h
++++ b/src/shell/bar/widgets/battery_widget.h
+@@ -87,6 +87,7 @@ private:
+ 
+   double m_lastEnergyRate = -1.0;
+   std::int64_t m_lastTimeToEmpty = -1;
++  BatteryFlow m_lastFlow; // galaxybook6
+   std::chrono::steady_clock::time_point m_lastTooltipRefreshTime;
+   Signal<>::ScopedConnection m_paletteConn;
+ };
+diff --git a/src/shell/control_center/tabs/monitor_tab.cpp b/src/shell/control_center/tabs/monitor_tab.cpp
+index 11c95ee..b326914 100644
+--- a/src/shell/control_center/tabs/monitor_tab.cpp
++++ b/src/shell/control_center/tabs/monitor_tab.cpp
+@@ -449,7 +449,7 @@ void MonitorTab::flushPendingBrightness(bool /*force*/) {
+     return;
+   }
+ 
+-  m_brightness->userSetBrightness(m_pendingDisplayId, m_pendingBrightness);
++  m_brightness->userSetBrightness(m_pendingDisplayId, m_pendingBrightness, "slider");
+   m_lastSentBrightness = m_pendingBrightness;
+   m_lastCommitAt = std::chrono::steady_clock::now();
+   m_ignoreStateUntil = m_lastCommitAt + kBrightnessStateHoldoff;
+diff --git a/src/shell/control_center/tabs/power_tab.cpp b/src/shell/control_center/tabs/power_tab.cpp
+index 56781d1..ea20a93 100644
+--- a/src/shell/control_center/tabs/power_tab.cpp
++++ b/src/shell/control_center/tabs/power_tab.cpp
+@@ -643,6 +643,11 @@ void PowerTab::syncBatteryStatus() {
+     return;
+   }
+ 
++  const UPowerDeviceInfo* battery = m_upower->defaultSystemBattery();
++  const BatteryChargeView view = battery != nullptr
++      ? batteryChargeView(*battery, state.onBattery, m_upower->batteryFlow())
++      : BatteryChargeView{.label = batteryStateLabel(state.state), .timeToStop = state.timeToFull};
++
+   if (m_statusGlyph != nullptr) {
+     m_statusGlyph->setGlyph(batteryGlyphName(state.percentage, state.state));
+   }
+@@ -650,7 +655,7 @@ void PowerTab::syncBatteryStatus() {
+     m_percentLabel->setText(std::format("{:.0F}%", state.percentage));
+   }
+   if (m_stateLabel != nullptr) {
+-    m_stateLabel->setText(batteryStateLabel(state.state));
++    m_stateLabel->setText(view.label);
+   }
+   if (m_levelBar != nullptr) {
+     m_levelBar->setProgress(static_cast<float>(std::clamp(state.percentage / 100.0, 0.0, 1.0)));
+@@ -658,26 +663,32 @@ void PowerTab::syncBatteryStatus() {
+     m_levelBar->setFill(colorSpecFromRole(low ? ColorRole::Error : ColorRole::Primary));
+   }
+ 
+-  const bool charging = state.state == BatteryState::Charging || state.state == BatteryState::PendingCharge;
+-  const std::int64_t seconds = charging ? state.timeToFull : state.timeToEmpty;
++  const bool charging = battery != nullptr
++      ? !state.onBattery
++      : state.state == BatteryState::Charging || state.state == BatteryState::PendingCharge;
++  const std::int64_t seconds = charging ? view.timeToStop : state.timeToEmpty;
+   if (m_timeRow != nullptr) {
+     const bool show = seconds > 0;
+     m_timeRow->setVisible(show);
+     if (show && m_timeLabel != nullptr) {
+       const std::string duration = formatDuration(std::chrono::seconds{seconds});
+       m_timeLabel->setText(
+-          i18n::tr(
+-              charging ? "control-center.power.time-to-full" : "control-center.power.time-to-empty", "time", duration
+-          )
++          charging && view.limit.has_value()
++              ? i18n::tr(
++                    "control-center.power.time-to-limit", "time", duration, "limit", static_cast<int>(*view.limit)
++                )
++              : i18n::tr(
++                    charging ? "control-center.power.time-to-full" : "control-center.power.time-to-empty", "time",
++                    duration
++                )
+       );
+     }
+   }
+ 
+   if (m_rateRow != nullptr) {
+-    const bool show = state.energyRate > 0.0;
+-    m_rateRow->setVisible(show);
+-    if (show && m_rateLabel != nullptr) {
+-      m_rateLabel->setText(std::format("{:.1F} W", state.energyRate));
++    m_rateRow->setVisible(!view.watts.empty());
++    if (!view.watts.empty() && m_rateLabel != nullptr) {
++      m_rateLabel->setText(view.watts);
+     }
+   }
+ }
+diff --git a/src/system/brightness_service.cpp b/src/system/brightness_service.cpp
+index 41f512a..8abeed8 100644
+--- a/src/system/brightness_service.cpp
++++ b/src/system/brightness_service.cpp
+@@ -2129,9 +2129,12 @@ void BrightnessService::setResolvedCoordinates(std::optional<double> latitude, s
+ 
+ // galaxybook6: only keys, the bar widget and the slider count as "changed by the user"; the automatic brightness
+ // of the Galaxy Book menu learns from this file and from nothing else.
+-void BrightnessService::userSetBrightness(const std::string& displayId, float value) {
+-  setBrightness(displayId, value);
++// Line: output, new %, old %, "key" or "slider".
++void BrightnessService::userSetBrightness(const std::string& displayId, float value, const char* source) {
+   const auto* display = findDisplay(displayId);
++  const float before = display != nullptr ? display->brightness : 0.0F;
++  setBrightness(displayId, value);
++  display = findDisplay(displayId);
+   const char* runtime = std::getenv("XDG_RUNTIME_DIR");
+   if (display == nullptr || runtime == nullptr) {
+     return;
+@@ -2139,7 +2142,8 @@ void BrightnessService::userSetBrightness(const std::string& displayId, float va
+   const std::string path = std::string(runtime) + "/galaxybook6-brightness-user";
+   {
+     std::ofstream out(path + ".tmp", std::ios::trunc);
+-    out << displayId << ' ' << static_cast<int>(std::clamp(value, 0.0F, 1.0F) * 100.0F + 0.5F) << '\n';
++    out << displayId << ' ' << static_cast<int>(std::clamp(value, 0.0F, 1.0F) * 100.0F + 0.5F) << ' '
++        << static_cast<int>(std::clamp(before, 0.0F, 1.0F) * 100.0F + 0.5F) << ' ' << source << '\n';
+   }
+   std::rename((path + ".tmp").c_str(), path.c_str());
+ }
+@@ -2307,7 +2311,7 @@ void BrightnessService::registerIpc(IpcService& ipc, const std::function<void(Ba
+       }
+ 
+       return applyToTargets(target, [this, step, direction](const BrightnessDisplay& display) {
+-        userSetBrightness(display.id, display.brightness + direction * *step);
++        userSetBrightness(display.id, display.brightness + direction * *step, "key");
+       });
+     });
+   };
+diff --git a/src/system/brightness_service.h b/src/system/brightness_service.h
+index eeec1a0..df203ed 100644
+--- a/src/system/brightness_service.h
++++ b/src/system/brightness_service.h
+@@ -77,7 +77,7 @@ public:
+ 
+   void setAllBrightness(float value);
+   void setBrightness(const std::string& displayId, float value);
+-  void userSetBrightness(const std::string& displayId, float value); // galaxybook6
++  void userSetBrightness(const std::string& displayId, float value, const char* source); // galaxybook6
+   void requestDdcRefresh();
+   void requestDdcRescan();
+   void reload(const BrightnessConfig& config, const LocationConfig& location);

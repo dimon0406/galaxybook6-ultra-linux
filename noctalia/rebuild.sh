@@ -27,4 +27,5 @@ makepkg -sf --noconfirm || die "the build of $new failed"
 rm -rf "$D/patches"; cp -r "$W/patches" "$D/patches"; cp PKGBUILD "$D/PKGBUILD"
 mkdir -p "$BUILD/noctalia-galaxybook6"; cp ./*.pkg.tar.zst "$BUILD/noctalia-galaxybook6/"
 sudo pacman -U "$BUILD/noctalia-galaxybook6/noctalia-galaxybook6-$new-"*.pkg.tar.zst
+sudo systemctl start galaxybook6-power.socket || :
 say "Done. Restart Noctalia or log in again."
