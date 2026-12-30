@@ -1,5 +1,5 @@
 -- Galaxy Book: VRR in Hyprland. The mode (Always, Fullscreen apps only, Off) and the monitors come from the Galaxy Book menu:
---   ~/.config/galaxybook6-tray.json: "vrr": 0 off, 1 always, 2 full screen only; "vrr_monitors": "laptop" and model names
+--   ~/.config/galaxybook6-tray.json: "vrr": 0 off, 1 always, 2 full screen only; "vrr_monitors": names of the models ("laptop": the built-in screen)
 -- Without that file VRR is off. Monitors that are not chosen in the menu never get it.
 -- The mode is put into the rule of every monitor and misc.vrr stays 0. A vrr value in your own monitor rules is ignored.
 -- Hyprland 0.57.2 does not notice a rule in which only vrr is different (CMonitorRule::compare leaves it out), so "off" would
@@ -13,11 +13,15 @@ local function screens()
     return ok and all or {}
 end
 
--- name and description of the monitor that a rule is for: "eDP-1", "DP-1" or "desc:beginning of the description"
+-- name and description (without the serial number) of the monitor that a rule is for: "eDP-1", "DP-1" or "desc:beginning of the description"
 local function which(output)
     local desc = output:match("^desc:(.*)")
     for _, m in ipairs(screens()) do
-        if m.name == output or desc and desc ~= "" and (m.description or ""):sub(1, #desc) == desc then return m.name, m.description or "" end
+        if m.name == output or desc and desc ~= "" and (m.description or ""):sub(1, #desc) == desc then
+            local d, n = m.description or "", m.serial or ""
+            if n ~= "" and d:sub(-#n - 1) == " " .. n then d = d:sub(1, -#n - 2) end
+            return m.name, d:gsub("%s+$", "")
+        end
     end
     return desc and "" or output, desc or ""
 end
@@ -32,7 +36,7 @@ local function mode(output)
     local name, desc = which(output)
     local laptop = name:find("^eDP") or desc:find("Samsung Display Corp", 1, true)
     for want in (conf:match('"vrr_monitors":%s*(%b[])') or '"laptop"'):gmatch('"([^"]+)"') do
-        if want == "laptop" and laptop or want ~= "laptop" and desc:find(want, 1, true) then return v end
+        if want == "laptop" and laptop or want ~= "laptop" and (desc == want or desc:sub(-#want - 1) == " " .. want) then return v end
     end
     return 0
 end

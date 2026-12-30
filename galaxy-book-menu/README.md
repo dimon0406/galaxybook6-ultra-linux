@@ -2,10 +2,10 @@
 
 A tray menu for the settings of the laptop. Works in Hyprland with Noctalia and in Plasma. English, or Russian if the system is.
 
-* **Automatic brightness** of the laptop screen by the light sensor, with your correction remembered. External monitors are
-  not touched.
-* **Keyboard light** by the light sensor: a level for each kind of light, off after a pause in typing. From the keyboard only
-  the fact of a key press is taken, never which key.
+* **Automatic brightness** of the laptop screen by the light sensor, with your correction remembered. What changed it, and when, is
+  in `~/.local/state/galaxybook6-tray/correction.log`. External monitors are not touched.
+* **Keyboard light** by the light sensor: a level for each kind of light, off after a pause in typing (**Turn off after**: 5 seconds
+  to 5 minutes, your own time, or never). From the keyboard only the fact of a key press is taken, never which key.
 * Fan mode and power profile, battery charge limit, USB charging while off, turning on with the lid.
 * VRR: Always, Fullscreen apps only or Off (the default), and on which monitors. See [below](#vrr-in-hyprland).
 * Screen rate, **Stay awake** with a timer, what keeps the laptop from sleeping.
