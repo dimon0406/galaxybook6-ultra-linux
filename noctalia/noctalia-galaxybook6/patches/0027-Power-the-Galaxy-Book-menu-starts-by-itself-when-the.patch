@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 19:21:52 +0000
+Subject: [PATCH] Power: the Galaxy Book menu starts by itself when the
+ limit is asked for
+
+---
+ assets/translations/en.json | 2 +-
+ assets/translations/ru.json | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/assets/translations/en.json b/assets/translations/en.json
+index 9f1694f..d3cbf5f 100644
+--- a/assets/translations/en.json
++++ b/assets/translations/en.json
+@@ -516,7 +516,7 @@
+         "externally-managed": "Set by another tool. Configure UPower to manage charge thresholds.",
+         "firmware-managed": "Charging is managed by system firmware",
+         "full-charge": "Can charge to 100%",
+-        "menu-closed": "Start the Galaxy Book menu to change the limit",
++        "menu-closed": "Starting the Galaxy Book menu…",
+         "not-changed": "Not changed: {reason}",
+         "starts": "Starts below {start}%",
+         "starts-stops": "Starts below {start}% · Stops at {end}%",
+diff --git a/assets/translations/ru.json b/assets/translations/ru.json
+index d1f79d4..90235e7 100644
+--- a/assets/translations/ru.json
++++ b/assets/translations/ru.json
+@@ -516,7 +516,7 @@
+         "externally-managed": "Установлено другим инструментом. Настройте UPower для управления порогами зарядки.",
+         "firmware-managed": "Зарядка управляется системной прошивкой",
+         "full-charge": "Может зарядиться до 100%",
+-        "menu-closed": "Чтобы сменить лимит, запустите меню Galaxy Book",
++        "menu-closed": "Запускаю меню Galaxy Book…",
+         "not-changed": "Не изменено: {reason}",
+         "starts": "Включается ниже {start}%",
+         "starts-stops": "Старт при < {start}% · Стоп на {end}%",
+-- 
+2.98.0
+

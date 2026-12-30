@@ -1,0 +1,203 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 19:21:52 +0000
+Subject: [PATCH] Tray: an item can offer another menu for the right
+ button
+
+---
+ src/app/application_services.cpp      |  4 +++-
+ src/dbus/tray/tray_service.cpp        | 23 +++++++++++++++++++++--
+ src/dbus/tray/tray_service.h          |  7 +++++--
+ src/shell/bar/widgets/tray_widget.cpp |  2 +-
+ src/shell/tray/tray_menu.cpp          | 17 ++++++++++++++---
+ src/shell/tray/tray_menu.h            |  4 +++-
+ 6 files changed, 47 insertions(+), 10 deletions(-)
+
+diff --git a/src/app/application_services.cpp b/src/app/application_services.cpp
+index bc447f7..c5a5a07 100644
+--- a/src/app/application_services.cpp
++++ b/src/app/application_services.cpp
+@@ -1785,7 +1785,9 @@ void Application::initEarlySessionBusAndTray() {
+         *m_trayService, m_configService.config(), m_configService.config().osd.kinds.keyboardLayout
+     );
+   });
+-  m_trayService->setMenuToggleCallback([this](const std::string& itemId) { m_trayMenu.toggleForItem(itemId); });
++  m_trayService->setMenuToggleCallback([this](const std::string& itemId, bool rightClick) {
++    m_trayMenu.toggleForItem(itemId, rightClick);
++  });
+   startTrayService();
+ }
+ 
+diff --git a/src/dbus/tray/tray_service.cpp b/src/dbus/tray/tray_service.cpp
+index 2709cb8..b8550cd 100644
+--- a/src/dbus/tray/tray_service.cpp
++++ b/src/dbus/tray/tray_service.cpp
+@@ -853,9 +853,9 @@ void TrayService::setChangeCallback(ChangeCallback callback) { m_changeCallback
+ 
+ void TrayService::setMenuToggleCallback(MenuToggleCallback callback) { m_menuToggleCallback = std::move(callback); }
+ 
+-void TrayService::requestMenuToggle(const std::string& itemId) const {
++void TrayService::requestMenuToggle(const std::string& itemId, bool rightClick) const {
+   if (m_menuToggleCallback) {
+-    m_menuToggleCallback(itemId);
++    m_menuToggleCallback(itemId, rightClick);
+   }
+ }
+ 
+@@ -1216,6 +1216,25 @@ std::vector<TrayMenuEntry> TrayService::menuEntries(const std::string& itemId) {
+   return entries;
+ }
+ 
++std::vector<TrayMenuEntry> TrayService::rightClickEntries(const std::string& itemId) const {
++  const auto cacheIt = m_menuCache.find(itemId);
++  if (cacheIt == m_menuCache.end()) {
++    return {};
++  }
++  const auto& cache = cacheIt->second;
++  const auto rootIt = cache.childrenByParent.find(0);
++  if (rootIt == cache.childrenByParent.end()) {
++    return {};
++  }
++  for (const auto id : rootIt->second) {
++    const auto entryIt = cache.entriesById.find(id);
++    if (entryIt != cache.entriesById.end() && !entryIt->second.visible && entryIt->second.label == "right-click") {
++      return entriesForParent(cache.entriesById, cache.childrenByParent, id);
++    }
++  }
++  return {};
++}
++
+ std::vector<TrayMenuEntry> TrayService::menuEntriesForParent(const std::string& itemId, std::int32_t parentId) {
+   auto cacheIt = m_menuCache.find(itemId);
+   if (cacheIt == m_menuCache.end() || cacheIt->second.proxy == nullptr) {
+diff --git a/src/dbus/tray/tray_service.h b/src/dbus/tray/tray_service.h
+index f4da4de..f93b9f5 100644
+--- a/src/dbus/tray/tray_service.h
++++ b/src/dbus/tray/tray_service.h
+@@ -59,7 +59,7 @@ struct TrayMenuEntry {
+ class TrayService {
+ public:
+   using ChangeCallback = std::function<void()>;
+-  using MenuToggleCallback = std::function<void(const std::string&)>;
++  using MenuToggleCallback = std::function<void(const std::string&, bool rightClick)>;
+   // Called with the Activate reply; true when the item does not implement Activate.
+   using ActivateReplyCallback = std::function<void(bool unknownMethod)>;
+ 
+@@ -71,11 +71,14 @@ public:
+   void start();
+   void setChangeCallback(ChangeCallback callback);
+   void setMenuToggleCallback(MenuToggleCallback callback);
+-  void requestMenuToggle(const std::string& itemId) const;
++  void requestMenuToggle(const std::string& itemId, bool rightClick = false) const;
+   std::size_t itemCount() const noexcept;
+   std::vector<TrayItemInfo> items() const;
+   bool itemUsesDBusMenu(const std::string& itemId) const;
+   std::vector<TrayMenuEntry> menuEntries(const std::string& itemId);
++  // galaxybook6: an item may offer another menu for the right button: a hidden submenu "right-click" in the root of its
++  // menu. Empty when it has none, or when the menu is not loaded yet.
++  std::vector<TrayMenuEntry> rightClickEntries(const std::string& itemId) const;
+   std::vector<TrayMenuEntry> menuEntriesForParent(const std::string& itemId, std::int32_t parentId);
+   // Returns true if the click event was dispatched to DBus successfully.
+   // This does not imply the remote menu action completed successfully.
+diff --git a/src/shell/bar/widgets/tray_widget.cpp b/src/shell/bar/widgets/tray_widget.cpp
+index 1ee0ab3..25cad57 100644
+--- a/src/shell/bar/widgets/tray_widget.cpp
++++ b/src/shell/bar/widgets/tray_widget.cpp
+@@ -818,7 +818,7 @@ void TrayWidget::rebuild(Renderer& renderer) {
+         }
+       } else if (data.button == BTN_RIGHT) {
+         if (m_tray->itemUsesDBusMenu(itemId)) {
+-          m_tray->requestMenuToggle(itemId);
++          m_tray->requestMenuToggle(itemId, true);
+         } else {
+           (void)m_tray->openContextMenu(itemId, x, y);
+         }
+diff --git a/src/shell/tray/tray_menu.cpp b/src/shell/tray/tray_menu.cpp
+index 96065e7..2bb0359 100644
+--- a/src/shell/tray/tray_menu.cpp
++++ b/src/shell/tray/tray_menu.cpp
+@@ -268,7 +268,7 @@ void TrayMenu::onTrayChanged() {
+   }
+ }
+ 
+-void TrayMenu::toggleForItem(const std::string& itemId) {
++void TrayMenu::toggleForItem(const std::string& itemId, bool rightClick) {
+   if (itemId.empty()) {
+     close();
+     return;
+@@ -291,6 +291,7 @@ void TrayMenu::toggleForItem(const std::string& itemId) {
+   }
+ 
+   m_activeItemId = itemId;
++  m_rightClick = rightClick;
+ 
+   // Some dbusmenu servers only materialize menu rows after receiving "opened".
+   // Emit this before the first fetch so we don't render a persistent empty menu.
+@@ -532,7 +533,7 @@ void TrayMenu::refreshEntries() {
+   if (m_tray == nullptr || m_activeItemId.empty()) {
+     return;
+   }
+-  m_entries = m_tray->menuEntries(m_activeItemId);
++  m_entries = loadEntries(m_activeItemId);
+   if (!m_entries.empty() && trayDrawerEnabled(m_config)) {
+     const bool pinned = activeItemPinned();
+     m_entries.insert(
+@@ -569,6 +570,16 @@ void TrayMenu::refreshEntries() {
+   }
+ }
+ 
++std::vector<TrayMenuEntry> TrayMenu::loadEntries(const std::string& itemId) {
++  auto entries = m_tray->menuEntries(itemId); // also loads the menu when it is not here yet
++  if (m_rightClick) {
++    if (auto other = m_tray->rightClickEntries(itemId); !other.empty()) {
++      return other;
++    }
++  }
++  return entries;
++}
++
+ void TrayMenu::scheduleEntryRetry(int attempt) {
+   // Delays: 300ms, 900ms, 2000ms (total window ~3s). Kept small on purpose:
+   // longer retry loops hammer the server while the user is clicking and that is
+@@ -586,7 +597,7 @@ void TrayMenu::scheduleEntryRetry(int attempt) {
+     if (!m_visible || m_tray == nullptr || m_activeItemId != capturedItemId) {
+       return;
+     }
+-    auto fresh = m_tray->menuEntries(capturedItemId);
++    auto fresh = loadEntries(capturedItemId);
+     if (fresh.empty()) {
+       scheduleEntryRetry(attempt + 1);
+       return;
+diff --git a/src/shell/tray/tray_menu.h b/src/shell/tray/tray_menu.h
+index cb72a69..3a40621 100644
+--- a/src/shell/tray/tray_menu.h
++++ b/src/shell/tray/tray_menu.h
+@@ -33,7 +33,7 @@ public:
+   void initialize(WaylandConnection& wayland, ConfigService* config, TrayService* tray, RenderContext* renderContext);
+   void onTrayChanged();
+ 
+-  void toggleForItem(const std::string& itemId);
++  void toggleForItem(const std::string& itemId, bool rightClick = false);
+   void close();
+   void onFontChanged();
+   void onThemeChanged();
+@@ -59,6 +59,7 @@ private:
+   };
+ 
+   void refreshEntries();
++  std::vector<TrayMenuEntry> loadEntries(const std::string& itemId);
+   void scheduleEntryRetry(int attempt);
+   uint32_t surfaceHeightPx() const;
+   uint32_t submenuHeightPx(const std::vector<TrayMenuEntry>& submenuEntries) const;
+@@ -91,6 +92,7 @@ private:
+   RenderContext* m_renderContext = nullptr;
+ 
+   std::string m_activeItemId;
++  bool m_rightClick = false; // opened with the right button
+   std::vector<TrayMenuEntry> m_entries;
+   std::unique_ptr<MenuInstance> m_instance;
+ 
+-- 
+2.98.0
+
