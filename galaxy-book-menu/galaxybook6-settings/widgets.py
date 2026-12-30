@@ -20,15 +20,16 @@ SYSTEM = {}                                                    # the colours of 
 
 # How this window looks. Only this file; the laptop does not know about it.
 PREFS = os.path.join(GLib.get_user_config_dir(), 'galaxybook6-settings.json')
-LEAST = 85                                                     # below this the words behind the window get in the way of the words in it
-STANDARD = {'opacity': 97, 'blur': True, 'theme': 'system', 'accent': 'system', 'text': 100, 'density': 'normal', 'motion': True, 'side': 'last', 'start': 'last'}
+LEAST = 20
+# glass: how solid the background is, 72 as in the terminal (background_opacity of kitty). cards: how solid the cards are on top of it.
+STANDARD = {'glass': 72, 'cards': 40, 'blur': True, 'theme': 'system', 'accent': 'system', 'text': 100, 'density': 'normal', 'motion': True, 'side': 'last', 'start': 'last'}
 P = dict(STANDARD)
 
 
 def load_prefs():
     try:
         got = json.load(open(PREFS))
-        ok = {'opacity': lambda v: LEAST <= v <= 100, 'theme': ('system', 'dark', 'light').__contains__, 'accent': lambda v: v == 'system' or re.fullmatch('#[0-9a-f]{6}', v),
+        ok = {'glass': lambda v: LEAST <= v <= 100, 'cards': lambda v: 0 <= v <= 100, 'theme': ('system', 'dark', 'light').__contains__, 'accent': lambda v: v == 'system' or re.fullmatch('#[0-9a-f]{6}', v),
               'text': (90, 100, 115, 130).__contains__, 'density': ('normal', 'compact').__contains__, 'side': ('last', 'open', 'closed').__contains__}
         P.update({k: v for k, v in got.items() if k in P and type(v) is type(P[k]) and ok.get(k, lambda v: True)(v)})
     except (OSError, ValueError, AttributeError):
@@ -109,54 +110,67 @@ def rgb(h, al=1.0):
     return (*(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4)), al)
 
 
+def through():
+    """How much of what is behind the window is still seen through a card, from 0 to 1."""
+    return (1 - P['glass'] / 100) * (1 - P['cards'] / 100)
+
+
+def glass_css():
+    """Only the see-through part, on its own: it changes with every step of the slider. Words, icons and controls are always solid."""
+    a, bg, card, fg = S.rgba, C['bg'], C['card'], C['fg']
+    g, k = P['glass'] / 100, P['cards'] / 100
+    blur = ' backdrop-filter: blur(24px);' if P['blur'] and g < 1 else ''      # GTK 4.22 and later tells the desktop itself where to blur
+    return f'''window.gbs {{ background: {a(bg, g)};{blur} }}
+.card {{ background: {a(card, k)}; }} .side.open {{ background: {a(card, k * .7)}; }} .side.open.over {{ background: {bg}; }}'''
+
+
 def css():
     a, fg, bg, ac, on, card = S.rgba, C['fg'], C['bg'], C['accent'], C['on_accent'], C['card']
     dim = .80 if C['dark'] else .82                            # words under a setting: readable over a wallpaper too
-    glass = P['opacity'] / 100
-    blur = ' backdrop-filter: blur(24px);' if P['blur'] and glass < 1 else ''      # GTK 4.22 and later tells the desktop itself where to blur
+    over = lambda c, k, under=card: mix(under, c, k)            # as see-through as it looks on a card, but solid
     text = f'''
 window.gbs, window.gbs * {{ font-family: "{FONT[0]}", sans-serif; font-size: 15px; letter-spacing: 0; }}
-window.gbs {{ background: {a(bg, glass)}; color: {fg};{blur} }}
+window.gbs {{ color: {fg}; }}
 window.gbs .ic {{ font-family: "{ICONFONT[0]}"; font-size: 20px; font-weight: 400; }}
 window.gbs .ic.s {{ font-size: 17px; }} window.gbs .ic.l {{ font-size: 30px; }}
 window.gbs .h1 {{ font-size: 24px; font-weight: 600; }} window.gbs .h2 {{ font-size: 16px; font-weight: 600; }}
 window.gbs .big {{ font-size: 46px; font-weight: 500; }} window.gbs .mid {{ font-size: 20px; font-weight: 600; }}
-.t {{ font-weight: 500; }} window.gbs .d {{ font-size: 13.5px; color: {a(fg, dim)}; }} .v {{ font-weight: 600; color: {ac}; }}
+.t {{ font-weight: 500; }} window.gbs .d {{ font-size: 13.5px; color: {over(fg, dim)}; }} .v {{ font-weight: 600; color: {ac}; }}
 .good {{ color: {ac}; }} .warn {{ color: {'#ffcf70' if C['dark'] else '#8a5a00'}; }} .bad {{ color: {'#ff9b8f' if C['dark'] else '#b3261e'}; }}
 .side {{ padding: 11px 10px; border-right: 1px solid transparent; transition: background 200ms ease; }}
-.side.open {{ background: {a(card, .45)}; }} .side.over {{ background: {a(bg, .985)}; border-right-color: {a(fg, .12)}; box-shadow: 8px 0 30px rgba(0,0,0,.30); }}
+.side.over {{ border-right-color: {a(fg, .12)}; box-shadow: 8px 0 30px rgba(0,0,0,.30); }}
 .scrim {{ background: rgba(0,0,0,.38); }}
 .gbs button {{ background: transparent; border: none; box-shadow: none; color: {fg}; min-height: 0; min-width: 0; outline: none; transition: background 160ms ease; }}
-.gbs button.nav {{ padding: 0; border-radius: 14px; min-height: 46px; color: {a(fg, .86)}; }}
+.gbs button.nav {{ padding: 0; border-radius: 14px; min-height: 46px; color: {over(fg, .86)}; }}
 .gbs button.nav:hover, .gbs button.x:hover {{ background: {a(fg, .09)}; }}
 .gbs button.nav.on {{ background: {ac}; color: {on}; font-weight: 600; }}
 .gbs button.x {{ border-radius: 12px; min-width: 40px; min-height: 40px; padding: 0; }}
-.card {{ background: {a(card, .62)}; border: 1px solid {a(fg, .09)}; border-radius: 18px; padding: 18px 20px; }}
+.card {{ border: 1px solid {a(fg, .09)}; border-radius: 18px; padding: 18px 20px; }}
 .row {{ padding: 13px 8px; margin: 0 -8px; border-radius: 12px; transition: background 400ms ease; }}
 .row.line {{ border-top: 1px solid {a(fg, .08)}; border-radius: 0; }} .card > .row:first-child {{ padding-top: 0; }}
 .card > .row:last-child, .card > box:last-child > .row:last-child {{ padding-bottom: 0; }}
 .card > .seg {{ margin-bottom: 14px; }} .card > .seg:last-child {{ margin-bottom: 0; }}
 .flash {{ background: {a(ac, .22)}; }}
-.gbs entry {{ background: {a(card, .62)}; color: {fg}; border: 1px solid {a(fg, .10)}; border-radius: 12px; min-height: 38px; padding: 0 12px; box-shadow: none; outline: none; }}
-.gbs entry:focus-within {{ border-color: {ac}; }} .gbs entry > text > placeholder {{ color: {a(fg, .74)}; opacity: 1; }} .gbs entry > image {{ color: {a(fg, .8)}; }}
-.seg {{ background: {a(bg, .75)}; border: 1px solid {a(fg, .08)}; border-radius: 12px; padding: 3px; }}
-.gbs .seg > button {{ border-radius: 9px; padding: 6px 10px; min-height: 24px; color: {a(fg, .86)}; font-weight: 500; }}
+.gbs entry {{ background: {card}; color: {fg}; border: 1px solid {a(fg, .10)}; border-radius: 12px; min-height: 38px; padding: 0 12px; box-shadow: none; outline: none; }}
+.gbs entry:focus-within {{ border-color: {ac}; }} .gbs entry > text > placeholder {{ color: {over(fg, .74)}; opacity: 1; }} .gbs entry > image {{ color: {over(fg, .8)}; }}
+.seg {{ background: {mix(bg, card, .3)}; border: 1px solid {a(fg, .08)}; border-radius: 12px; padding: 3px; }}
+.gbs .seg > button {{ border-radius: 9px; padding: 6px 10px; min-height: 24px; color: {over(fg, .86)}; font-weight: 500; }}
 .gbs .seg > button:hover {{ background: {a(fg, .08)}; }} .gbs .seg > button.on {{ background: {ac}; color: {on}; font-weight: 600; }}
-.gbs button.q, .gbs menubutton.q > button {{ background: {a(fg, .08)}; border: 1px solid {a(fg, .10)}; border-radius: 10px; padding: 5px 13px; min-height: 24px; }}
-.gbs button.q:hover, .gbs menubutton.q > button:hover {{ background: {a(fg, .15)}; }} .gbs button.main {{ background: {ac}; color: {on}; font-weight: 600; }}
+.gbs button.q, .gbs menubutton.q > button {{ background: {over(fg, .08)}; border: 1px solid {over(fg, .18)}; border-radius: 10px; padding: 5px 13px; min-height: 24px; }}
+.gbs button.q:hover, .gbs menubutton.q > button:hover {{ background: {over(fg, .15)}; }} .gbs button.main {{ background: {ac}; color: {on}; font-weight: 600; }}
 .gbs button.main:hover {{ background: {a(ac, .86)}; }}
 .gbs button:focus-visible, .gbs switch:focus-visible, .gbs scale:focus-visible > trough {{ outline: 2px solid {a(ac, .75)}; outline-offset: 2px; }}
 .gbs button:disabled, .gbs switch:disabled, .gbs scale:disabled {{ opacity: .45; }}
-.gbs switch {{ background: {a(fg, .18)}; border: none; border-radius: 99px; min-width: 46px; min-height: 26px; padding: 0; outline: none; transition: background 180ms ease; }}
+.gbs switch {{ background: {over(fg, .22)}; border: none; border-radius: 99px; min-width: 46px; min-height: 26px; padding: 0; outline: none; transition: background 180ms ease; }}
 .gbs switch:checked {{ background: {ac}; }}
 .gbs switch > slider {{ background: {fg}; border: none; box-shadow: none; border-radius: 99px; min-width: 20px; min-height: 20px; margin: 3px; }}
 .gbs switch:checked > slider {{ background: {on}; }} .gbs switch > image {{ -gtk-icon-source: none; min-width: 0; min-height: 0; }}
 .gbs scale {{ padding: 9px 0; }} .gbs scale > trough {{ background: transparent; border: none; box-shadow: none; min-height: 6px; outline: none; }}
 .gbs scale > trough > highlight, .gbs scale > trough > fill {{ background: transparent; border: none; margin: 0; padding: 0; min-width: 0; min-height: 0; }}
 .gbs scale > trough > slider {{ background: {ac}; border: 4px solid {card}; box-shadow: none; outline: none; min-width: 16px; min-height: 16px; margin: -9px; border-radius: 99px; }}
-.toast {{ background: {a(bg, .97)}; border: 1px solid {a(fg, .16)}; border-radius: 14px; padding: 10px 16px; box-shadow: 0 8px 26px rgba(0,0,0,.35); }}
+.toast {{ background: {bg}; border: 1px solid {a(fg, .16)}; border-radius: 14px; padding: 10px 16px; box-shadow: 0 8px 26px rgba(0,0,0,.35); }}
 .gbs popover > contents {{ background: {bg}; color: {fg}; border: 1px solid {a(fg, .16)}; border-radius: 14px; padding: 12px; }} .gbs popover > arrow {{ background: {bg}; }}
-.gbs spinbutton {{ background: {a(card, .8)}; border: 1px solid {a(fg, .12)}; border-radius: 10px; color: {fg}; box-shadow: none; outline: none; }}
+.gbs spinbutton {{ background: {card}; border: 1px solid {a(fg, .12)}; border-radius: 10px; color: {fg}; box-shadow: none; outline: none; }}
 .gbs scrolledwindow, .gbs viewport, .gbs stack {{ background: transparent; }}
 .gbs scrollbar {{ background: transparent; border: none; }} .gbs scrollbar slider {{ background: {a(fg, .28)}; border: none; min-width: 5px; min-height: 34px; }}
 tooltip.background {{ background: {bg}; color: {fg}; border: 1px solid {a(fg, .16)}; border-radius: 10px; }}
@@ -182,7 +196,9 @@ class Look:
         g = Gtk.Settings.get_default()
         self.motion = g.get_property('gtk-enable-animations')
         self.own = Gtk.CssProvider()
+        self.pane, self.tick = Gtk.CssProvider(), 0
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), self.own, Gtk.STYLE_PROVIDER_PRIORITY_USER + 20)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), self.pane, Gtk.STYLE_PROVIDER_PRIORITY_USER + 21)
         self.theme = S.Theme(on_change=self.changed)
 
     def changed(self, c):
@@ -190,10 +206,20 @@ class Look:
         find_font()
         self.apply()
 
+    def glass(self, **k):
+        """While a slider moves: no more often than the screen can show it."""
+        P.update(k)
+
+        def put():
+            self.tick = 0
+            self.pane.load_from_string(glass_css())
+        self.tick = self.tick or GLib.timeout_add(12, put)
+
     def apply(self):
         Gtk.Settings.get_default().set_property('gtk-enable-animations', self.motion and P['motion'])
         C.update(palette())
         self.own.load_from_string(css())
+        self.pane.load_from_string(glass_css())
         for d in DRAWN:
             d.queue_draw()
 
@@ -384,7 +410,7 @@ class Slide(Gtk.Overlay):
         y, z = h / 2, lo if self.zero is None else self.zero
         c.set_line_cap(1)
         c.set_line_width(6)
-        for f, t, col in ((lo, hi, rgb(C['fg'], .18)), (z, self.s.get_value(), rgb(C['accent']))):
+        for f, t, col in ((lo, hi, rgb(mix(C['card'], C['fg'], .22))), (z, self.s.get_value(), rgb(C['accent']))):
             if f != t:
                 c.set_source_rgba(*col)
                 c.move_to(x(f), y)
@@ -404,7 +430,7 @@ def painter(area, c):
         l = area.create_pango_layout(s)
         l.set_font_description(Pango.FontDescription(sized(font)))
         tw, th = l.get_pixel_size()
-        c.set_source_rgba(*rgb(col or C['fg'], al))
+        c.set_source_rgba(*rgb(col or mix(C['card'], C['fg'], al)))
         c.move_to(x - tw * side, y - th / 2)
         PangoCairo.show_layout(c, l)
         return tw

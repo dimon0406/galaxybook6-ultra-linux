@@ -36,6 +36,18 @@ seconds = lambda t: tr('Never', 'Никогда') if not t else ' '.join(x for x
 signed = lambda n: f'{n:+.0f}%'.replace('-', '−') if n else '0%'
 
 
+def vrr_words(m, mode):
+    """What VRR does on this screen now. mode: 0 off (here or everywhere), 2 only in full screen, 1 always."""
+    lo, hi, hz = m.get('vrr-from', 0), m.get('vrr-to', 0), m['rate']
+    if not m['vrr']:
+        return tr('cannot do VRR', 'не умеет VRR')
+    if not mode:
+        return tr('VRR off', 'VRR выключен')
+    if lo and not hi:
+        return tr(f'no VRR at {hz} Hz', f'в режиме {hz} Гц VRR не работает')
+    return (tr(f'VRR {lo}–{hi} Hz', f'VRR {lo}–{hi} Гц') if hi else tr('VRR, range unknown', 'VRR, диапазон неизвестен')) + (tr(' in full screen', ' на весь экран') if mode == 2 else '')
+
+
 def span(s):
     """Minutes and hours of a rest time."""
     m = max(1, round(s / 60))
@@ -452,27 +464,17 @@ class App(Gtk.Application):
             mark = len(self.found)
             for m in self.v.get('screens', []):
                 title = BUILT_IN if m['built-in'] else m['name']
-                lo, hi, hz = m.get('vrr-from', 0), m.get('vrr-to', 0), m['rate']
                 size = f'{m["width"]} × {m["height"]}'
-                if not m['vrr']:
-                    span_ = tr('cannot do VRR', 'не умеет VRR')
-                elif hi:
-                    span_ = tr(f'VRR {lo}–{hi} Hz', f'VRR {lo}–{hi} Гц')
-                elif lo:
-                    span_ = tr(f'no VRR at {hz} Hz', f'в режиме {hz} Гц VRR не работает')
-                else:
-                    span_ = tr('VRR range unknown', 'диапазон VRR неизвестен')
+                used = m['vrr'] and (kde or m['name'] in self.v.get('vrr-monitors', []))
+                span_ = vrr_words(m, self.v.get('vrr') if used else 0)
                 rows.append(self.row(title, size + ', ' + span_, lab(tr(f'{m["rate"]} Hz now', f'сейчас {m["rate"]} Гц'), 't'), icon='device-laptop' if m['built-in'] else 'device-desktop'))
                 s = Gtk.Switch(valign=CENTER, halign=END, active=m['name'] in self.v.get('vrr-monitors', []) or kde and m['vrr'], sensitive=m['vrr'] and not kde)
                 name(s, 'VRR: ' + title)
                 s.connect('state-set', lambda s, on, n=m['name']: self.vrr_screen(n, on))
-                vrows.append(self.row(title, tr('Cannot do VRR.', 'Не умеет VRR.') if not m['vrr'] else
-                                      tr(f'{lo}–{hi} Hz now, at {hz} Hz.', f'Сейчас {lo}–{hi} Гц, при {hz} Гц.') if hi else
-                                      tr(f'Does not work at {hz} Hz: this screen needs more than {lo} Hz.', f'При {hz} Гц не работает: этому экрану нужно больше {lo} Гц.') if lo else
-                                      tr('The screen does not tell its range.', 'Экран не сообщает свой диапазон.'), s,
+                vrows.append(self.row(title, span_[0].upper() + span_[1:], s,
                                       icon='device-laptop' if m['built-in'] else 'device-desktop'))
             del self.found[mark:]                               # they come and go with the cable
-        self.bind(('screens', 'refresh-rate', 'refresh-rates', 'vrr-monitors', 'desktop'), screens)
+        self.bind(('screens', 'refresh-rate', 'refresh-rates', 'vrr', 'vrr-monitors', 'desktop'), screens)
         return Page([top, (c1, c2)]), ['light', 'brightness', 'curve'], 1
 
     def vrr_screen(self, screen, on):
@@ -847,17 +849,24 @@ class App(Gtk.Application):
             s.connect('notify::active', lambda s, _: s.get_active() != P[k] and self.pref(k, s.get_active()))
             self.prefs.append(lambda: s.set_active(P[k]))
             return s
-        see, val = Slide(LEAST, 100, lambda n: self.pref('opacity', n), words=tr('Background', 'Фон')), lab('', 'v', width_chars=5, xalign=1)
+        hard = lab(tr('At this value what is behind may get in the way of the text.', 'При таком значении то, что сзади, может мешать читать.'), 'd', 'warn', wrap=True, margin_top=8, visible=False)
 
-        def live(x):
-            val.set_label(f'{x:.0f}%')
-            if P['opacity'] != round(x):
-                P['opacity'] = round(x)
-                self.look.apply()
-        see.live = live
-        self.prefs.append(lambda: see.show(P['opacity']))
-        back = self.row(tr('Background', 'Фон'), tr('100% lets nothing through. It does not go below 85%, so that the text stays readable.', '100% ничего не пропускает. Меньше 85% не ставится, чтобы текст читался.'), None, True)
-        back.append(box(H, 14, see, val, margin_top=8))
+        def clear_slider(k, low, title, words):
+            see, val = Slide(low, 100, lambda n: self.pref(k, n), words=title, wait=250), lab('', 'v', width_chars=5, xalign=1)
+
+            def live(x):
+                val.set_label(f'{x:.0f}%')
+                if P[k] != x:
+                    self.look.glass(**{k: x})
+                hard.set_visible(through() > (.45 if P['blur'] and HYPR else .2))
+            see.live = live
+            self.prefs.append(lambda: (see.show(P[k]), live(P[k])))
+            r = self.row(title, words, None, k == 'glass')
+            r.append(box(H, 14, see, val, margin_top=8))
+            return r
+        back = clear_slider('glass', LEAST, tr('Background', 'Фон'), tr('How solid the window is. Text, icons and buttons always stay solid. 72% is the same as the terminal.', 'Насколько окно непрозрачное. Текст, значки и кнопки всегда непрозрачные. 72% - как у терминала.'))
+        slabs = clear_slider('cards', 0, tr('Cards', 'Карточки'), tr('How much the cards cover the background. At 0% only their frames are left.', 'Насколько карточки закрывают фон. При 0% остаются только рамки.'))
+        slabs.append(hard)
         dots = box(H, 6, valign=CENTER)
         own = Gtk.Entry(max_length=7, width_chars=8, max_width_chars=8, valign=CENTER, placeholder_text='#rrggbb')
         name(own, tr('Accent colour', 'Цвет акцента'))
@@ -899,8 +908,8 @@ class App(Gtk.Application):
         color = self.row(tr('Accent colour', 'Цвет акцента'), tr('A colour that would be hard to read is made lighter or darker by itself.', 'Плохо читаемый цвет сам станет светлее или темнее.'), same)
         color.append(box(H, 14, dots, own, margin_top=8))
         undo_look = btn(tr('Reset the look', 'Сбросить вид приложения'), self.reset_look)
-        c1 = self.card(tr('Look', 'Вид'), tr('Only this window. The laptop is not touched.', 'Только это окно. Ноутбук не трогает.'), back,
-                       self.row(tr('Blur what is behind', 'Размытие фона'), tr('Seen when the background is below 100%.', 'Видно, когда фон меньше 100%.'), switch('blur', tr('Blur what is behind', 'Размытие фона'))) if HYPR else None,
+        c1 = self.card(tr('Look', 'Вид'), tr('Only this window. The laptop is not touched.', 'Только это окно. Ноутбук не трогает.'), back, slabs,
+                       self.row(tr('Blur what is behind', 'Размытие фона'), tr('The same blur as in other windows. Seen when the background is below 100%.', 'То же размытие, что у других окон. Видно, когда фон меньше 100%.'), switch('blur', tr('Blur what is behind', 'Размытие фона'))) if HYPR else None,
                        self.row(tr('Theme', 'Тема'), '', seg('theme', {'system': tr('As in the system', 'Как в системе'), 'dark': tr('Dark', 'Тёмная'), 'light': tr('Light', 'Светлая')})), color,
                        self.row(tr('Text size', 'Размер текста'), '', seg('text', {n: f'{n}%' for n in (90, 100, 115, 130)})),
                        self.row(tr('Density', 'Плотность'), tr('Compact fits more on the screen.', 'В компактной на экран входит больше.'), seg('density', {'normal': tr('Normal', 'Обычная'), 'compact': tr('Compact', 'Компактная')})),
@@ -950,7 +959,7 @@ class App(Gtk.Application):
 
         def put(look, icon):
             P.update(look)
-            self.pref('opacity', P['opacity'])
+            self.pref('glass', P['glass'])
             new = {k: VT('s', v) for k, v in icon.items() if self.v.get(k) != v}
             if new:
                 self.many(new, lambda err: err and self.toast(err, bad=True))
@@ -1011,7 +1020,7 @@ class App(Gtk.Application):
                 put = {k: self.kind(k, v) for k, v in new.items()}
                 if style:
                     P.update(STANDARD)
-                    self.pref('opacity', P['opacity'])
+                    self.pref('glass', P['glass'])
                     for k, v in (('tray-left', 'menu'), ('tray-right', 'sections')):
                         if k in icon:
                             put[k], old[k] = VT('s', v), VT('s', icon[k])
@@ -1019,7 +1028,7 @@ class App(Gtk.Application):
                 def undo():
                     if style:
                         P.update(was)
-                        self.pref('opacity', P['opacity'])
+                        self.pref('glass', P['glass'])
                     if old:
                         self.many(old, lambda err: err and self.toast(err, bad=True))
 

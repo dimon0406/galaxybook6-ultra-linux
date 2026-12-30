@@ -29,8 +29,10 @@ of the menu). Pages: Display, Keyboard, Power, Sleep & Lid, Touchpad & Mouse, Ca
 * The brightness curve with your correction, light thresholds and levels of the keyboard light, what goes from the charger into the laptop and the battery.
 * **System**: did everything come back after sleep, and what was changed lately and where.
 * Every page can go back to standard: you see first what would change, and there is an undo.
-* Look: colours, light or dark, text size, density, opacity. Ctrl+F searches, Ctrl+B folds the side panel, Ctrl+1…7 open the pages.
-* The window has no settings of its own and does not run in the background. It asks the menu, which is started if it is not running.
+* Look: colours, light or dark, text size, density. The background goes from 20 to 100%, the cards have a slider of their own, text and buttons stay solid.
+  The blur is the one of Hyprland, with a switch. 72% is the same as kitty in [glass-theme](../glass-theme).
+* Ctrl+F searches, Ctrl+B folds the side panel, Ctrl+1…7 open the pages.
+* Apart from its own look the window keeps no settings, and it does not run in the background. It asks the menu, which is started if it is not running.
 
 Parts that are not installed (autoscroll, camera, Fn keys) are not shown.
 
@@ -38,7 +40,8 @@ Parts that are not installed (autoscroll, camera, Fn keys) are not shown.
 |---|---|
 | ![Sleep](../docs/screenshots/sleep.png) | ![App settings](../docs/screenshots/app.png) |
 
-**Not checked yet** with real external monitors, only on the laptop screen and with virtual ones.
+**Not checked yet** with real external monitors, only on the laptop screen and with virtual ones. The see-through background and "VRR off" (version 1.2, menu
+1.29) were checked in a virtual machine only.
 
 ## VRR in Hyprland
 

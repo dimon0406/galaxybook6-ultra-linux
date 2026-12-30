@@ -288,10 +288,16 @@ class Screen:
         self.out = o['name']
         self.found(modes(o), (o['width'], o['height'], o['refreshRate']))
 
-    def words(self, hz):
-        """The rate for the menu: with VRR always, the range of the screen at this rate."""
-        lo, hi = vrr_span(self.out, hz)
-        return tr(f'{lo}–{hi} Hz', f'{lo}–{hi} Гц') if hi else tr(f'{hz} Hz', f'{hz} Гц')
+    def words(self, hz, on=True):
+        """The rate for the menu and what VRR does at it: off (everywhere or on this screen), only in full screen, always."""
+        t, (lo, hi) = tr(f'{hz} Hz', f'{hz} Гц'), vrr_span(self.out, hz)
+        if self.vrr is None or vrr_capable(self.out) is False:
+            return t
+        if not (self.vrr and on):
+            return t + tr(', VRR off', ', VRR выключен')
+        if lo and not hi:
+            return t + tr(', no VRR at this rate', ', VRR здесь не работает')
+        return t + (tr(f', VRR {lo}–{hi} Hz', f', VRR {lo}–{hi} Гц') if hi else ', VRR') + (tr(' in full screen', ' на весь экран') if self.vrr == 2 else '')
 
     def parse_wlr(self, out):
         o = next(o for o in json.loads(out) if o['name'].startswith('eDP'))
@@ -1549,6 +1555,7 @@ class App:
             window = []
         elif window and self.screen.kind == 'hypr':
             window = [('right-click', {'label': V('s', 'right-click'), 'visible': V('b', False), 'children-display': V('s', 'submenu')}, None, window)]
+        vrr_here = v.kind != 'hypr' or self.vrr_inner()
         out = [
             *(window[:2] if self.screen.kind != 'hypr' else window),
             item('vrr', 'VRR: ' + (tr('unavailable', 'недоступен') if v.vrr is None else (tr('off', 'выключен'), tr('always', 'всегда'), tr('fullscreen apps only', 'только для программ на весь экран'))[v.vrr]), enabled=v.vrr is not None, kids=[
@@ -1557,8 +1564,8 @@ class App:
             *([item('vrr_m', tr('VRR monitors: ', 'Мониторы с VRR: ') + (', '.join(n for x, n in v.ext if x in c['vrr_monitors']) or tr('none', 'нет')), kids=[
                 item('vrr_m_' + x, n, lambda x=x: self.vrr_mon(x), x in c['vrr_monitors']) for x, n in v.ext]
                 or [item('vrr_m0', tr('No screen with VRR is connected', 'Экранов с VRR не подключено'), enabled=False)])] if v.kind == 'hypr' else []),
-            item('hz', tr('Refresh rate: ', 'Частота экрана: ') + (tr('unavailable', 'недоступна') if not v.hz else v.words(v.hz) + tr(', follows motion', ', по движению') * ('–' in v.words(v.hz)) if v.vrr == 1 and (v.kind != 'hypr' or self.vrr_inner()) else tr(f'{v.hz} Hz', f'{v.hz} Гц')), enabled=len(v.rates) > 1, kids=[
-                item(f'hz{r}', (v.words(r) if v.vrr == 1 and (v.kind != 'hypr' or self.vrr_inner()) else tr(f'{r} Hz', f'{r} Гц')) + t, lambda r=r: self.screen_set(v.set_hz, r, 'hz'), v.hz == r, True)
+            item('hz', tr('Refresh rate: ', 'Частота экрана: ') + (tr('unavailable', 'недоступна') if not v.hz else v.words(v.hz, vrr_here)), enabled=len(v.rates) > 1, kids=[
+                item(f'hz{r}', (v.words(r, vrr_here) if v.vrr and vrr_here else tr(f'{r} Hz', f'{r} Гц')) + t, lambda r=r: self.screen_set(v.set_hz, r, 'hz'), v.hz == r, True)
                 for r, t in ((r, {120: tr(' — smoothest', ' — самый плавный'), 60: tr(' — saves power', ' — экономнее'), 48: tr(' — 24 fps movies, cursor is noticeably less smooth', ' — кино 24 к/с, курсор заметно менее плавный')}.get(r, '')) for r in v.rates)]),
             sep('s0'),
             item('bright', tr('Automatic screen brightness', 'Автояркость экрана'), self.do_bright, bright, enabled=light.have and self.bright.dir),
