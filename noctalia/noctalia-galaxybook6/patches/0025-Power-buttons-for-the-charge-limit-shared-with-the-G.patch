@@ -1,0 +1,527 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Galaxy Book6 Linux contributors
+ <121437900+dimon0406@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 17:59:45 +0000
+Subject: [PATCH] Power: buttons for the charge limit, shared with the Galaxy
+ Book menu
+
+---
+ assets/translations/en.json                   |   3 +
+ assets/translations/ru.json                   |   3 +
+ meson.build                                   |   1 +
+ src/app/application_ui.cpp                    |   1 +
+ src/dbus/power/galaxybook_charge_limit.cpp    | 127 ++++++++++++++++++
+ src/dbus/power/galaxybook_charge_limit.h      |  36 +++++
+ .../control_center/control_center_panel.cpp   |   2 +-
+ .../control_center/control_center_services.h  |   2 +
+ src/shell/control_center/tabs/power_tab.cpp   | 119 +++++++++++++++-
+ src/shell/control_center/tabs/power_tab.h     |  16 ++-
+ 10 files changed, 306 insertions(+), 4 deletions(-)
+ create mode 100644 src/dbus/power/galaxybook_charge_limit.cpp
+ create mode 100644 src/dbus/power/galaxybook_charge_limit.h
+
+diff --git a/assets/translations/en.json b/assets/translations/en.json
+index 9cba86c..aa1c4d5 100644
+--- a/assets/translations/en.json
++++ b/assets/translations/en.json
+@@ -508,6 +508,7 @@
+     "power": {
+       "battery": "Battery",
+       "charging": {
++        "charges-to": "Charges to {limit} %",
+         "configured": "Configured: {limits}",
+         "display-only": "Display only",
+         "error-denied": "Authorization was denied. Charge thresholds were not changed.",
+@@ -515,6 +516,8 @@
+         "externally-managed": "Set by another tool. Configure UPower to manage charge thresholds.",
+         "firmware-managed": "Charging is managed by system firmware",
+         "full-charge": "Can charge to 100%",
++        "menu-closed": "Start the Galaxy Book menu to change the limit",
++        "not-changed": "Not changed: {reason}",
+         "starts": "Starts below {start}%",
+         "starts-stops": "Starts below {start}% · Stops at {end}%",
+         "stops": "Stops at {end}%",
+diff --git a/assets/translations/ru.json b/assets/translations/ru.json
+index 6650089..41cec45 100644
+--- a/assets/translations/ru.json
++++ b/assets/translations/ru.json
+@@ -508,6 +508,7 @@
+     "power": {
+       "battery": "Батарея",
+       "charging": {
++        "charges-to": "Заряжается до {limit} %",
+         "configured": "Установлено: {limits}",
+         "display-only": "Только отображение",
+         "error-denied": "В авторизации отказано. Пороги зарядки не изменены.",
+@@ -515,6 +516,8 @@
+         "externally-managed": "Установлено другим инструментом. Настройте UPower для управления порогами зарядки.",
+         "firmware-managed": "Зарядка управляется системной прошивкой",
+         "full-charge": "Может зарядиться до 100%",
++        "menu-closed": "Чтобы сменить лимит, запустите меню Galaxy Book",
++        "not-changed": "Не изменено: {reason}",
+         "starts": "Включается ниже {start}%",
+         "starts-stops": "Старт при < {start}% · Стоп на {end}%",
+         "stops": "Отключается на {end}%",
+diff --git a/meson.build b/meson.build
+index 5504367..67852bb 100644
+--- a/meson.build
++++ b/meson.build
+@@ -509,6 +509,7 @@ _noctalia_sources = files(
+   'src/dbus/notification/kde_notification_client.cpp',
+   'src/dbus/notification/notification_poll_source.cpp',
+   'src/dbus/notification/notification_service.cpp',
++  'src/dbus/power/galaxybook_charge_limit.cpp',
+   'src/dbus/power/power_profiles_service.cpp',
+   'src/dbus/secret/secret_collection_probe.cpp',
+   'src/dbus/session_bus.cpp',
+diff --git a/src/app/application_ui.cpp b/src/app/application_ui.cpp
+index ac51133..eae0e56 100644
+--- a/src/app/application_ui.cpp
++++ b/src/app/application_ui.cpp
+@@ -666,6 +666,7 @@ void Application::initPanelManagerAndPanels() {
+       .spectrum = m_pipewireSpectrum.get(),
+       .upower = m_upowerService.get(),
+       .powerProfiles = m_powerProfilesService.get(),
++      .sessionBus = m_bus.get(), // galaxybook6
+       .network = m_networkService.get(),
+       .modem = m_modemManagerService.get(),
+       .networkSecrets = m_networkSecretAgent.get(),
+diff --git a/src/dbus/power/galaxybook_charge_limit.cpp b/src/dbus/power/galaxybook_charge_limit.cpp
+new file mode 100644
+index 0000000..c3ddefb
+--- /dev/null
++++ b/src/dbus/power/galaxybook_charge_limit.cpp
+@@ -0,0 +1,127 @@
++#include "dbus/power/galaxybook_charge_limit.h"
++
++#include "core/log.h"
++#include "dbus/session_bus.h"
++
++#include <chrono>
++#include <filesystem>
++#include <map>
++#include <sdbus-c++/sdbus-c++.h>
++
++namespace {
++  constexpr Logger kLog("charge-limit");
++
++  const sdbus::ServiceName kService{"org.galaxybook6.Tray"};
++  const sdbus::ObjectPath kPath{"/org/galaxybook6/Settings"};
++  constexpr auto kInterface = "org.galaxybook6.Settings";
++  using Values = std::map<std::string, sdbus::Variant>;
++} // namespace
++
++class GalaxyBookChargeLimit::Impl {
++public:
++  Impl(SessionBus& bus, std::function<void()> changed)
++      : m_changed(std::move(changed)), m_proxy(sdbus::createProxy(bus.connection(), kService, kPath)) {
++    m_proxy->uponSignal("Changed").onInterface(kInterface).call([this](const Values& values) {
++      m_error.clear();
++      take(values);
++      m_changed();
++    });
++  }
++
++  ~Impl() {
++    m_getCall.cancel();
++    m_setCall.cancel();
++  }
++
++  void refresh() {
++    if (!m_limits.empty() || m_asking) {
++      return;
++    }
++    try {
++      m_asking = true;
++      m_getCall = m_proxy->callMethodAsync("Get")
++                      .onInterface(kInterface)
++                      .withTimeout(std::chrono::seconds(3))
++                      .withArguments(std::vector<std::string>{"charge-limits"})
++                      .uponReplyInvoke([this](std::optional<sdbus::Error> error, const Values& values) {
++                        m_asking = false;
++                        if (!error) {
++                          take(values);
++                          m_changed();
++                        }
++                      });
++    } catch (const sdbus::Error& e) {
++      m_asking = false;
++      kLog.debug("the Galaxy Book menu was not asked: {}", e.what());
++    }
++  }
++
++  void set(std::int32_t percent) {
++    if (m_pending) {
++      return;
++    }
++    m_error.clear();
++    m_pending = percent;
++    try {
++      m_setCall = m_proxy->callMethodAsync("Set")
++                      .onInterface(kInterface)
++                      .withTimeout(std::chrono::seconds(60))
++                      .withArguments(std::string{"charge-limit"}, sdbus::Variant{percent})
++                      .uponReplyInvoke([this](std::optional<sdbus::Error> error) {
++                        if (error && error->getName() == sdbus::Error::Name{"org.freedesktop.DBus.Error.ServiceUnknown"}) {
++                          m_limits.clear(); // the menu was closed, the card says so
++                          m_pending.reset();
++                        } else {
++                          failed(error ? error->getMessage() : std::string{});
++                        }
++                        m_changed();
++                      });
++    } catch (const sdbus::Error& e) {
++      failed(e.getMessage());
++    }
++    m_changed();
++  }
++
++  std::function<void()> m_changed;
++  std::vector<std::int32_t> m_limits;
++  std::optional<std::int32_t> m_pending;
++  std::string m_error;
++
++private:
++  void failed(std::string error) {
++    m_pending.reset();
++    m_error = std::move(error);
++    if (!m_error.empty()) {
++      kLog.warn("the charge limit was not changed: {}", m_error);
++    }
++  }
++
++  void take(const Values& values) {
++    if (const auto it = values.find("charge-limits"); it != values.end()) {
++      try {
++        m_limits = it->second.get<std::vector<std::int32_t>>();
++      } catch (const sdbus::Error&) {
++      }
++    }
++  }
++
++  std::unique_ptr<sdbus::IProxy> m_proxy;
++  sdbus::PendingAsyncCall m_getCall;
++  sdbus::PendingAsyncCall m_setCall;
++  bool m_asking = false;
++};
++
++GalaxyBookChargeLimit::GalaxyBookChargeLimit(SessionBus& bus, std::function<void()> changed)
++    : m_impl(std::make_unique<Impl>(bus, std::move(changed))) {}
++GalaxyBookChargeLimit::~GalaxyBookChargeLimit() = default;
++
++bool GalaxyBookChargeLimit::installed() {
++  std::error_code ec;
++  return std::filesystem::exists("/usr/bin/galaxybook6-tray", ec);
++}
++
++const std::vector<std::int32_t>& GalaxyBookChargeLimit::limits() const noexcept { return m_impl->m_limits; }
++std::optional<std::int32_t> GalaxyBookChargeLimit::pending() const noexcept { return m_impl->m_pending; }
++const std::string& GalaxyBookChargeLimit::error() const noexcept { return m_impl->m_error; }
++void GalaxyBookChargeLimit::refresh() { m_impl->refresh(); }
++void GalaxyBookChargeLimit::set(std::int32_t percent) { m_impl->set(percent); }
+diff --git a/src/dbus/power/galaxybook_charge_limit.h b/src/dbus/power/galaxybook_charge_limit.h
+new file mode 100644
+index 0000000..dc858c2
+--- /dev/null
++++ b/src/dbus/power/galaxybook_charge_limit.h
+@@ -0,0 +1,36 @@
++#pragma once
++
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <optional>
++#include <string>
++#include <vector>
++
++class SessionBus;
++
++// galaxybook6: the charge limit of the Galaxy Book menu (org.galaxybook6.Tray). The menu owns the setting: it writes to the
++// kernel and says whether that worked. The value itself is read from the kernel by UPowerService, not from here.
++class GalaxyBookChargeLimit {
++public:
++  GalaxyBookChargeLimit(SessionBus& bus, std::function<void()> changed);
++  ~GalaxyBookChargeLimit();
++
++  GalaxyBookChargeLimit(const GalaxyBookChargeLimit&) = delete;
++  GalaxyBookChargeLimit& operator=(const GalaxyBookChargeLimit&) = delete;
++
++  // Installed at all; without the menu the card of UPower stays.
++  static bool installed();
++
++  // Limits to choose from, empty while the menu does not run.
++  [[nodiscard]] const std::vector<std::int32_t>& limits() const noexcept;
++  [[nodiscard]] std::optional<std::int32_t> pending() const noexcept;
++  [[nodiscard]] const std::string& error() const noexcept;
++
++  void refresh(); // cheap: asks only while the limits are unknown
++  void set(std::int32_t percent);
++
++private:
++  class Impl;
++  std::unique_ptr<Impl> m_impl;
++};
+diff --git a/src/shell/control_center/control_center_panel.cpp b/src/shell/control_center/control_center_panel.cpp
+index 169beca..8c7dab8 100644
+--- a/src/shell/control_center/control_center_panel.cpp
++++ b/src/shell/control_center/control_center_panel.cpp
+@@ -73,7 +73,7 @@ ControlCenterPanel::ControlCenterPanel(const ControlCenterServices& services) {
+   m_tabs[tabIndex(TabId::Monitor)] = std::make_unique<MonitorTab>(services.brightness, services.config);
+   m_tabs[tabIndex(TabId::System)] = std::make_unique<SystemTab>(services.sysmon);
+   m_tabs[tabIndex(TabId::ScreenTime)] = std::make_unique<ScreenTimeTab>(services.screenTime, services.config);
+-  m_tabs[tabIndex(TabId::Power)] = std::make_unique<PowerTab>(services.upower, services.powerProfiles);
++  m_tabs[tabIndex(TabId::Power)] = std::make_unique<PowerTab>(services.upower, services.powerProfiles, services.sessionBus);
+   m_tabs[tabIndex(TabId::Commands)] = std::make_unique<CommandsTab>(); // galaxybook6
+   m_tabButtons.fill(nullptr);
+   m_tabContainers.fill(nullptr);
+diff --git a/src/shell/control_center/control_center_services.h b/src/shell/control_center/control_center_services.h
+index 4797de8..73ac2f1 100644
+--- a/src/shell/control_center/control_center_services.h
++++ b/src/shell/control_center/control_center_services.h
+@@ -26,6 +26,7 @@ class PipeWireService;
+ class PipeWireSpectrum;
+ class PowerProfilesService;
+ class ScreenTimeService;
++class SessionBus;
+ class SystemMonitorService;
+ class ThumbnailService;
+ class UPowerService;
+@@ -51,6 +52,7 @@ struct ControlCenterServices {
+   PipeWireSpectrum* spectrum = nullptr;
+   UPowerService* upower = nullptr;
+   PowerProfilesService* powerProfiles = nullptr;
++  SessionBus* sessionBus = nullptr; // galaxybook6
+   INetworkService* network = nullptr;
+   ModemManagerService* modem = nullptr;
+   NetworkSecretAgent* networkSecrets = nullptr;
+diff --git a/src/shell/control_center/tabs/power_tab.cpp b/src/shell/control_center/tabs/power_tab.cpp
+index 87d624c..3c5e529 100644
+--- a/src/shell/control_center/tabs/power_tab.cpp
++++ b/src/shell/control_center/tabs/power_tab.cpp
+@@ -1,6 +1,7 @@
+ #include "shell/control_center/tabs/power_tab.h"
+ 
+ #include "core/deferred_call.h"
++#include "dbus/power/galaxybook_charge_limit.h"
+ #include "dbus/power/power_profiles_service.h"
+ #include "dbus/upower/upower_service.h"
+ #include "i18n/i18n.h"
+@@ -118,8 +119,10 @@ bool PowerTab::shouldShowChargeLimit(const UPowerChargeLimitState& state) noexce
+   return hasNumericThreshold || firmwareManaged || chargeLimitControlState(state).visible;
+ }
+ 
+-PowerTab::PowerTab(UPowerService* upower, PowerProfilesService* powerProfiles)
+-    : m_upower(upower), m_powerProfiles(powerProfiles) {}
++PowerTab::PowerTab(UPowerService* upower, PowerProfilesService* powerProfiles, SessionBus* sessionBus)
++    : m_upower(upower), m_powerProfiles(powerProfiles), m_sessionBus(sessionBus) {}
++
++PowerTab::~PowerTab() = default;
+ 
+ std::unique_ptr<Flex> PowerTab::create() {
+   const float scale = contentScale();
+@@ -410,6 +413,7 @@ void PowerTab::setActive(bool active) {
+   if (!active) {
+     m_powerTimer.stop();
+     m_powerReading.reset();
++    m_galaxyBook.reset();
+     if (m_powerMeter && std::abs(m_powerMeter->rest() - m_savedRest) >= 0.1) {
+       m_savedRest = m_powerMeter->rest();
+       SystemPowerReader::saveRest(m_savedRest);
+@@ -424,6 +428,13 @@ void PowerTab::setActive(bool active) {
+     m_powerMeter.emplace(m_savedRest);
+   }
+   m_upower->refreshChargeStop();
++  if (m_sessionBus != nullptr && GalaxyBookChargeLimit::installed()) {
++    m_galaxyBook = std::make_unique<GalaxyBookChargeLimit>(*m_sessionBus, [this] {
++      m_upower->refreshChargeStop();
++      PanelManager::instance().refresh();
++    });
++    m_galaxyBook->refresh();
++  }
+   m_powerReading = std::make_shared<PowerReading>();
+   measurePower();
+   m_powerTimer.startRepeating(std::chrono::seconds(1), [this] { measurePower(); });
+@@ -452,6 +463,9 @@ void PowerTab::measurePower() {
+ 
+ void PowerTab::powerMeasured(const SystemPowerReader::Reading& reading) {
+   m_upower->refreshChargeStop();
++  if (m_galaxyBook != nullptr) {
++    m_galaxyBook->refresh();
++  }
+   const UPowerDeviceInfo* battery = m_upower->defaultSystemBattery();
+   if (battery == nullptr) {
+     return;
+@@ -494,6 +508,11 @@ void PowerTab::onClose() {
+   m_chargingList = nullptr;
+   m_chargeLimitRows.clear();
+   m_lastChargeLimitKey.clear();
++  m_limitRow = nullptr;
++  m_limitLabel = nullptr;
++  m_limitNote = nullptr;
++  m_limitButtons = nullptr;
++  m_limitValues.clear();
+   m_profilesCard = nullptr;
+   m_profiles = nullptr;
+   m_inhibitedRow = nullptr;
+@@ -525,10 +544,106 @@ void PowerTab::doUpdate(Renderer& /*renderer*/) {
+   rebuildPeripherals();
+ }
+ 
++// galaxybook6: "Charges to 80%" and a row of buttons with the limits of the Galaxy Book menu. The value is the one in the kernel; the
++// menu writes it, so both show the same.
++void PowerTab::syncGalaxyBookLimit() {
++  const UPowerDeviceInfo* battery = m_upower->defaultSystemBattery();
++  const auto actual = battery != nullptr ? battery->chargeLimit.effectiveEnd : std::nullopt;
++  m_chargingCard->setVisible(actual.has_value());
++  if (!actual) {
++    return;
++  }
++
++  // A limit set by another tool gets a button of its own while it is in force.
++  std::vector<std::int32_t> values = m_galaxyBook->limits();
++  const auto current = static_cast<std::int32_t>(*actual);
++  if (!values.empty() && std::ranges::find(values, current) == values.end()) {
++    values.push_back(current);
++    std::ranges::sort(values);
++  }
++
++  if (m_limitRow == nullptr || values != m_limitValues) {
++    for (auto& entry : m_chargeLimitRows) {
++      m_chargingList->removeChild(entry.row);
++    }
++    m_chargeLimitRows.clear();
++    m_lastChargeLimitKey.clear();
++    if (m_limitRow != nullptr) {
++      m_chargingList->removeChild(m_limitRow);
++    }
++    m_limitButtons = nullptr;
++    m_limitValues = values;
++
++    const float scale = contentScale();
++    auto row = ui::column({.out = &m_limitRow, .align = FlexAlign::Stretch, .gap = Style::spaceSm * scale});
++    row->addChild(
++        ui::label({
++            .out = &m_limitLabel,
++            .text = "",
++            .fontSize = Style::fontSizeBody * scale,
++            .color = colorSpecFromRole(ColorRole::OnSurface),
++        })
++    );
++    if (!values.empty()) {
++      std::vector<ui::SegmentedOption> options;
++      options.reserve(values.size());
++      for (const auto value : values) {
++        options.push_back({.label = std::format("{}%", value)});
++      }
++      row->addChild(
++          ui::segmented({
++              .out = &m_limitButtons,
++              .options = std::move(options),
++              .fontSize = Style::fontSizeCaption,
++              .scale = scale,
++              .surfaceOpacity = panelCardOpacity(),
++              .surfaceRole = ColorRole::Surface,
++              .equalSegmentWidths = true,
++              .onChange = [this](std::size_t index) {
++                if (m_galaxyBook != nullptr && index < m_limitValues.size()) {
++                  m_galaxyBook->set(m_limitValues[index]);
++                }
++              },
++          })
++      );
++    }
++    row->addChild(
++        ui::label({
++            .out = &m_limitNote,
++            .text = "",
++            .fontSize = Style::fontSizeCaption * scale,
++            .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
++            .visible = false,
++        })
++    );
++    m_chargingList->addChild(std::move(row));
++  }
++
++  m_limitLabel->setText(i18n::tr("control-center.power.charging.charges-to", "limit", current));
++  if (m_limitButtons != nullptr) {
++    const auto shown = m_galaxyBook->pending().value_or(current);
++    const auto it = std::ranges::find(m_limitValues, shown);
++    m_limitButtons->setSelectedIndexSilently(static_cast<std::size_t>(std::distance(m_limitValues.begin(), it)));
++    m_limitButtons->setEnabled(!m_galaxyBook->pending());
++  }
++  const std::string& error = m_galaxyBook->error();
++  std::string note = error.empty() ? std::string{} : i18n::tr("control-center.power.charging.not-changed", "reason", error);
++  if (note.empty() && values.empty()) {
++    note = i18n::tr("control-center.power.charging.menu-closed");
++  }
++  m_limitNote->setVisible(!note.empty());
++  m_limitNote->setText(note);
++  m_limitNote->setColor(colorSpecFromRole(error.empty() ? ColorRole::OnSurfaceVariant : ColorRole::Error));
++}
++
+ void PowerTab::rebuildChargeLimits() {
+   if (m_chargingCard == nullptr || m_chargingList == nullptr || m_upower == nullptr) {
+     return;
+   }
++  if (m_galaxyBook != nullptr) {
++    syncGalaxyBookLimit();
++    return;
++  }
+ 
+   std::vector<UPowerDeviceInfo> batteries;
+   for (auto& device : m_upower->batteryDevices()) {
+diff --git a/src/shell/control_center/tabs/power_tab.h b/src/shell/control_center/tabs/power_tab.h
+index 734950d..b83888f 100644
+--- a/src/shell/control_center/tabs/power_tab.h
++++ b/src/shell/control_center/tabs/power_tab.h
+@@ -15,7 +15,9 @@ class Glyph;
+ class Label;
+ class ProgressBar;
+ class Renderer;
++class GalaxyBookChargeLimit;
+ class Segmented;
++class SessionBus;
+ class Toggle;
+ class UPowerService;
+ class PowerProfilesService;
+@@ -24,7 +26,9 @@ struct UPowerChargeLimitState;
+ 
+ class PowerTab : public Tab {
+ public:
+-  PowerTab(UPowerService* upower, PowerProfilesService* powerProfiles);
++  PowerTab(UPowerService* upower, PowerProfilesService* powerProfiles, SessionBus* sessionBus = nullptr);
++
++  ~PowerTab() override;
+ 
+   std::unique_ptr<Flex> create() override;
+   void onClose() override;
+@@ -67,12 +71,14 @@ private:
+   void measurePower(); // galaxybook6
+   void powerMeasured(const SystemPowerReader::Reading& reading);
+   void rebuildChargeLimits();
++  void syncGalaxyBookLimit(); // galaxybook6
+   void syncPowerProfiles();
+   void syncBatteryHealth();
+   void rebuildPeripherals();
+ 
+   UPowerService* m_upower = nullptr;
+   PowerProfilesService* m_powerProfiles = nullptr;
++  SessionBus* m_sessionBus = nullptr;
+ 
+   Flex* m_root = nullptr;
+ 
+@@ -115,6 +121,14 @@ private:
+   std::vector<ChargeLimitRow> m_chargeLimitRows;
+   std::string m_lastChargeLimitKey;
+ 
++  // galaxybook6: the limits of the Galaxy Book menu instead of the UPower switch
++  std::unique_ptr<GalaxyBookChargeLimit> m_galaxyBook; // while the tab is on the screen
++  std::vector<std::int32_t> m_limitValues;
++  Flex* m_limitRow = nullptr;
++  Label* m_limitLabel = nullptr;
++  Label* m_limitNote = nullptr;
++  Segmented* m_limitButtons = nullptr;
++
+   // Power profiles
+   Flex* m_profilesCard = nullptr;
+   Segmented* m_profiles = nullptr;

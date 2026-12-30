@@ -6,7 +6,7 @@
 pkgname=noctalia-galaxybook6
 _pkgname=noctalia
 pkgver=5.8.0
-pkgrel=20
+pkgrel=21
 pkgdesc='Noctalia with Galaxy Book patches (workspace overview, Commands tab, lock and power button fixes)'
 arch=('x86_64')
 url='https://github.com/noctalia-dev/noctalia'

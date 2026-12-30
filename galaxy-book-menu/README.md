@@ -29,6 +29,13 @@ monitor rules and `misc.vrr` have no effect.
 Why a file of its own: Hyprland 0.57.2 does not notice a monitor rule in which only `vrr` has changed, so switching it off
 with such a rule did nothing until the next config reload. With this file **Off** works at once, also under a full-screen window.
 
+## Settings on D-Bus
+
+The menu offers its settings on the session bus, so that other programs change the same thing and see each other's changes:
+`org.galaxybook6.Tray`, `/org/galaxybook6/Settings`, interface `org.galaxybook6.Settings` with `Get(as) -> a{sv}`, `Set(s, v)` and
+the signal `Changed(a{sv})`. `Set` answers after the value has been written and read back from the kernel, or with an error that
+says why. For now: `charge-limit`. The Power tab of the patched [Noctalia](../noctalia) uses it.
+
 ## More settings
 
 Two keyboard layouts (optional): `"layout_internal": "us", "layout_external": "gb"` in that file switches the first layout

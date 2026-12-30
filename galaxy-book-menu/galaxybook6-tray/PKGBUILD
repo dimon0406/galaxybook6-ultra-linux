@@ -1,6 +1,6 @@
 # Tray menu for Samsung Galaxy Book6 settings (Plasma, Hyprland or Mango with Noctalia).
 pkgname=galaxybook6-tray
-pkgver=1.25
+pkgver=1.26
 pkgrel=1
 pkgdesc="Tray menu for Samsung Galaxy Book6 settings (VRR, profile, keyboard light, charge limit, camera, RTX status)"
 arch=(any)

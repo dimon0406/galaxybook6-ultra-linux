@@ -31,6 +31,7 @@ SPEEDS = {  # autoscroll speed profiles (Wheeltani settings.toml)
 }
 FNKEY = '/usr/bin/galaxybook6-fnkey'          # Fn+F10 / Fn+F11 (package galaxybook6-fnkeys)
 V = GLib.Variant
+LIMITS = (80, 90, 100)                        # the helper allows the same values
 MODES = {'quiet': 'power-saver', 'balanced': 'balanced', 'performance': 'performance'}
 DARK, LAMP, BRIGHT, QUIET = (1, 2, 3, 5, 8), (3, 5, 8, 10), (10, 15, 20, 30, 50, 100, 200), (5, 10, 30, 60, 300, 0)
 
@@ -96,6 +97,68 @@ def run(argv, done=None):
         if done:
             done(p.get_if_exited() and p.get_exit_status() == 0, out or '', err or '')
     p.communicate_utf8_async(None, None, fin)
+
+
+class Settings:
+    """Settings on the session bus: org.galaxybook6.Tray, /org/galaxybook6/Settings. Other programs (the Power tab of Noctalia)
+    change the same things here as the menu does. Set answers when the value is written and read back, otherwise with an error
+    that says why. Changed comes with every change, whoever made it."""
+    PATH, IFACE = '/org/galaxybook6/Settings', 'org.galaxybook6.Settings'
+    XML = '''<node><interface name="org.galaxybook6.Settings">
+     <method name="Get"><arg name="keys" type="as" direction="in"/><arg name="values" type="a{sv}" direction="out"/></method>
+     <method name="Set"><arg name="key" type="s" direction="in"/><arg name="value" type="v" direction="in"/></method>
+     <signal name="Changed"><arg name="values" type="a{sv}"/></signal></interface></node>'''
+    LIMIT = next(iter(sorted(glob.glob('/sys/class/power_supply/BAT*/charge_control_end_threshold'))), '/nonexistent')
+
+    def __init__(self, app):
+        self.app, self.sent = app, None
+        self.get = {'charge-limit': self.limit, 'charge-limits': lambda: V('ai', LIMITS) if self.limit() else None}
+        self.set = {'charge-limit': ('i', self.set_limit)}
+        app.ses.c.register_object(self.PATH, Gio.DBusNodeInfo.new_for_xml(self.XML).interfaces[0], self.method, None, None)
+        self.sent = self.values()
+        self.watch = Gio.File.new_for_path(self.LIMIT).monitor_file(Gio.FileMonitorFlags.NONE, None)   # written by another program
+        self.watch.connect('changed', lambda *a: self.tell())
+
+    def values(self, keys=()):
+        return {k: v for k, f in self.get.items() if not keys or k in keys for v in [f()] if v is not None}
+
+    def tell(self):
+        """Tell what has changed since the last time."""
+        now = self.values()
+        diff = {k: v for k, v in now.items() if k not in self.sent or not v.equal(self.sent[k])}
+        if diff:
+            self.sent = now
+            self.app.ses.c.emit_signal(None, self.PATH, self.IFACE, 'Changed', V('(a{sv})', (diff,)))
+            self.app.changed()
+
+    def limit(self):
+        n = read(self.LIMIT) or ''
+        return V('i', int(n)) if n.isdigit() else None
+
+    def set_limit(self, n, done):
+        def written(ok, out, err):
+            now = read(self.LIMIT)
+            if ok and now != str(n):
+                ok, err = False, tr(f'the laptop kept the limit at {now}%', f'ноутбук оставил лимит {now}%')
+            self.tell()
+            done(None if ok else err.strip() or tr('the limit was not changed', 'лимит не изменён'))
+        if n not in LIMITS:
+            return done(tr(f'{n}% is not possible, only ', f'{n}% нельзя, только ') + ', '.join(map(str, LIMITS)))
+        run(['pkexec', HELPER, 'charge-limit', str(n)], written)
+
+    def choose(self, key, val):
+        """A choice in the menu: an error is shown as a notification."""
+        self.set[key][1](val, lambda err: (err and self.app.error(tr('Failed: ', 'Не получилось: ') + err), self.app.changed()))
+
+    def method(self, conn, sender, path, iface, name, args, inv):
+        if name == 'Get':
+            return inv.return_value(V('(a{sv})', (self.values(args.unpack()[0]),)))
+        key, val = args.get_child_value(0).get_string(), args.get_child_value(1).get_variant()
+        sig, act = self.set.get(key, (None, None))
+        if not sig or val.get_type_string() != sig:
+            return inv.return_dbus_error('org.galaxybook6.Settings.Error', (tr('wrong type of value: ', 'значение не того вида: ') if sig else
+                                         tr('unknown setting: ', 'нет такой настройки: ')) + key)
+        act(val.unpack(), lambda err: inv.return_dbus_error('org.galaxybook6.Settings.Error', err) if err else inv.return_value(None))
 
 
 class Bus:
@@ -1194,6 +1257,7 @@ class App:
         Gio.bus_watch_name(Gio.BusType.SESSION, 'org.kde.StatusNotifierWatcher', Gio.BusNameWatcherFlags.NONE,
                            lambda *a: self.ses.call('org.kde.StatusNotifierWatcher', '/StatusNotifierWatcher',
                                                     'org.kde.StatusNotifierWatcher', 'RegisterStatusNotifierItem', V('(s)', (self.name,))), None)
+        self.settings = Settings(self)
         self.screen.refresh(self.restore)
         self._reapply = 0
         self.kbdlayout = KbdLayout(self, self.screen.kind)
@@ -1327,7 +1391,7 @@ class App:
         match, levels = c['kbd_mode'] == 'match', c[k.mode()[1]]
         km = 'match' if match else 'two'
         mode = self.profile.active()
-        lim = next(filter(None, map(read, sorted(glob.glob('/sys/class/power_supply/BAT*/charge_control_end_threshold')))), None)
+        lim = read(Settings.LIMIT)
         usb, lid = read(FW + 'usb_charging/current_value'), read(FW + 'power_on_lid_open/current_value')
         cam = self.ses.call('org.freedesktop.systemd1', '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager', 'GetUnitFileState', V('(s)', (VCAM,)))
         fk = os.path.exists(FNKEY)
@@ -1413,8 +1477,8 @@ class App:
                       ((tr('Dark: below', 'Темно: меньше'), tr('Light: above', 'Светло: больше')), (DARK, (5, *BRIGHT))))))]]),
             sep('s3'),
             item('lim', tr(f'Charge limit: {lim or "?"}%', f'Лимит заряда: {lim or "?"}%'), enabled=lim is not None, kids=[
-                item(f'lim{n}', f'{n}%' + t, lambda n=n: self.helper('charge-limit', str(n)), str(n) == lim, True)
-                for n, t in ((80, tr(' — best for the battery', ' — бережёт батарею')), (90, ''), (100, tr(' — full charge', ' — полный заряд')))]),
+                item(f'lim{n}', f'{n}%' + t, lambda n=n: self.settings.choose('charge-limit', n), str(n) == lim, True)
+                for n in LIMITS for t in [{80: tr(' — best for the battery', ' — бережёт батарею'), 100: tr(' — full charge', ' — полный заряд')}.get(n, '')]]),
             item('usb', tr('USB charging while the laptop is off', 'Зарядка по USB при выключенном ноутбуке'), lambda: self.helper('usb-charging', str(int(usb != '1'))), usb == '1', enabled=usb is not None),
             item('lid', tr('Turn on when the lid opens', 'Включать при открытии крышки'), lambda: self.helper('lid-power-on', str(int(lid != '1'))), lid == '1', enabled=lid is not None),
             *([item('pk', tr('Power button: ', 'Кнопка питания: ') + {'lock': tr('lock', 'блокировка'), 'sleep': tr('sleep', 'сон')}.get(c['power_key'], tr('nothing', 'ничего')), kids=[

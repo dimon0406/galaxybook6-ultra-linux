@@ -26,6 +26,7 @@ While the patched package is installed, updates of the package `noctalia` do not
 | 0021 | one command that closes every overlay |
 | 0022, 0024 | battery: watts with a sign and the time left, measured by the charge counter; while charging the time up to your charge limit ("until 80%", "until full" at 100), and a new limit counts at once |
 | 0023 | Power tab: how much the whole laptop uses ("System ~34 W") next to what goes into or out of the battery |
+| 0025 | Power tab: buttons for the charge limit, the same ones as in the [Galaxy Book menu](../galaxy-book-menu), and a change in one shows in the other at once. Without that menu the UPower switch stays |
 
 **System watts.** On battery this is simply the battery. On the charger it is the energy counter of the processor and memory, plus
 the NVIDIA card while it is awake (it is not woken for this), plus the rest of the laptop, which is learnt while you are on
