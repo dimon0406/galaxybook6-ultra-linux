@@ -1,0 +1,18 @@
+#!/bin/bash
+# pacman-include add|remove: our Include line in /etc/pacman.conf. Needs root. The result is checked before it replaces the file.
+set -euo pipefail
+F=${PACMAN_CONF:-/etc/pacman.conf}; OWN=/etc/pacman.d/galaxybook6-own.conf; T=$F.gb6new; trap 'rm -f "$T"' EXIT
+MARK='# galaxybook6: packages with our own changes are not updated from outside'
+all() { pacman-conf --config "$1" | grep -v '^IgnorePkg = '; }
+cp -a "$F" "$T"
+case ${1:-} in
+    add) ! grep -qxF "Include = $OWN" "$F" || { echo "    pacman.conf: nothing to change"; exit 0; }
+         [ -f "$OWN" ] || { echo "ERROR: $OWN is missing" >&2; exit 1; }
+         awk -v m="$MARK" -v i="Include = $OWN" '{print} !d && /^\[options\][[:space:]]*$/ {print m; print i; d=1}' "$F" >"$T"
+         pacman-conf --config "$T" IgnorePkg | grep -qxF 'galaxybook6-*' || { echo "ERROR: pacman does not read the new line, pacman.conf stays as it was" >&2; exit 1; } ;;
+    remove) grep -qxF "Include = $OWN" "$F" || { echo "    pacman.conf: nothing to change"; exit 0; }
+         awk -v m="$MARK" -v i="Include = $OWN" '$0 != m && $0 != i' "$F" >"$T" ;;
+    *) sed -n 2p "$0"; exit 2 ;;
+esac
+[ "$(all "$F")" = "$(all "$T")" ] || { echo "ERROR: something else would change, pacman.conf stays as it was" >&2; exit 1; }
+mv -f "$T" "$F"; echo "    pacman.conf: line ${1/%add/added}" | sed 's/line remove$/line removed/'

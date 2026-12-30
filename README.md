@@ -51,6 +51,7 @@ model and ask before going on.
 | [hyprland](hyprland) | Hyprland config: gestures, 5 workspaces per monitor, windows that find their way back after undocking, hiding windows | cachyos-hypr-noctalia, best with noctalia |
 | [monitors](monitors) | Monique, a graphical monitor configurator, with fixes for new monitors, scales and gaps; Super+P and Fn+F4 open a menu: laptop only, mirror, extend, external only | cachyos-hypr-noctalia |
 | [x11-scale](x11-scale) | Programs without Wayland (Steam, Zoom) follow the scale of the screen, games keep the real resolution | Hyprland |
+| [update-guard](update-guard) | Updates (pacman, paru, yay, Cachy-Update) do not replace the packages of this repository, and you see when a new version is out | |
 | [glass-theme](glass-theme) | The Glass look: 6 palettes, 12 wallpapers, font | cachyos-hypr-noctalia |
 
 **Sleep, lid and dock** have no folder of their own: the fixes are in `fingerprint` (reader after sleep), `fn-keys`
@@ -79,7 +80,7 @@ Want everything? Run this from the repository folder:
 ```sh
 bash -c '
 for part in camera fn-keys mic-led fingerprint power-button light-sensor power-profiles noctalia \
-            galaxy-book-menu autoscroll glass-theme hyprland monitors x11-scale crash-lock; do
+            galaxy-book-menu autoscroll glass-theme hyprland monitors x11-scale crash-lock update-guard; do
     echo "=== $part"
     (cd "$part" && ./install.sh) || { echo "Stopped at $part, the parts after it were not installed."; exit 1; }
 done
@@ -170,8 +171,11 @@ The laptop itself runs the owner's own builds of the same fixes, not these files
 so the camera, the light sensor, the Fn keys, the microphone light and the fingerprint reader were confirmed with those builds
 only. The code is meant to be the same, but the cleaned-up packages have not been run on a real Galaxy Book yet.
 
-**Not checked with real external monitors yet**: Galaxy Book Settings, the menu 1.28, `x11-scale` and the new rule for the Zoom preview run on the
+**Not checked with real external monitors yet**: Galaxy Book Settings, the tray menu, `x11-scale` and the new rule for the Zoom preview run on the
 laptop with its own screen. How they behave with a dock was tried with virtual monitors only.
+
+**Checked in a virtual machine only, not on the laptop yet**: the see-through background of Galaxy Book Settings 1.2, "VRR off" in the settings and in the
+menu 1.29, Monique 1.1.1 with the patch, and `update-guard`.
 
 ## Licenses
 

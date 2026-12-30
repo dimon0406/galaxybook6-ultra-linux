@@ -1,0 +1,59 @@
+#!/bin/bash
+# galaxybook6-own: the packages that were built here with our own changes, and updates.
+#   galaxybook6-own list     the ones that are installed
+#   galaxybook6-own guard    is every one of them in IgnorePkg? prints those that are not, exit code 1 if there are any
+#   galaxybook6-own news     what has come out where they come from: NAME INSTALLED NEW SOURCE, one per line. Changes nothing
+# "news" asks the package databases of this computer, aur.archlinux.org and github.com, and sends nothing but the names below.
+set -uo pipefail
+export LC_ALL=C.UTF-8
+DB=${CHECKUPDATES_DB:-/var/lib/pacman}          # a fresher copy of the databases, if there is one (checkupdates)
+
+# package here | kind | where from. repo: a package of the distribution, aur: of the AUR, git: last commit, tag: last version tag
+SOURCES='noctalia-galaxybook6|repo|noctalia
+galaxybook6-power-profiles|repo|power-profiles-daemon
+galaxybook6-libcamera-awb|repo|libcamera
+monique|aur|monique
+monique-galaxybook6|aur|monique
+v4l2-relayd|aur|v4l2-relayd
+libfprint-egismoc-sdcp-git|git|https://github.com/itAlex240/libfprint-egismoc-sdcp
+galaxybook6-camera-dkms|git|https://github.com/z4ziggy/galaxybook6-camera
+weylus-galaxybook6|tag|https://github.com/electronstudio/WeylusCommunityEdition'
+
+list() { pacman -Qq | grep -E "^(galaxybook6-.*|$(cut -d'|' -f1 <<<"$SOURCES" | paste -sd'|'))$"; }
+
+guard() {
+    local p g hit rc=0 pats; mapfile -t pats < <(pacman-conf IgnorePkg 2>/dev/null)
+    while read -r p; do
+        hit=; for g in "${pats[@]}"; do [[ -n $g && $p == $g ]] && hit=1; done      # patterns as in pacman: galaxybook6-*
+        [ -n "$hit" ] || { echo "$p"; rc=1; }
+    done < <(list)
+    return $rc
+}
+
+plain() { local v=${1#*:}; echo "${v%-*}"; }     # without the epoch and the number of the build
+newer() { [ -n "$2" ] && [ "$(vercmp "$2" "$1")" -gt 0 ]; }
+
+news() {
+    local p kind from full have new names json
+    names=$(while IFS='|' read -r p kind from; do [ "$kind" = aur ] && pacman -Qq "$p" >/dev/null 2>&1 && echo "&arg[]=$from"; done <<<"$SOURCES" | sort -u | tr -d '\n')
+    json=; [ -z "$names" ] || json=$(curl -gfsS -m 10 "https://aur.archlinux.org/rpc/v5/info?${names#&}" 2>/dev/null)
+    while IFS='|' read -r p kind from; do
+        full=$(pacman -Q "$p" 2>/dev/null | cut -d' ' -f2); [ -n "$full" ] || continue
+        have=$(plain "$full"); new=
+        case $kind in
+            repo) new=$(pacman -Si --dbpath "$DB" "$from" 2>/dev/null | sed -n 's/^Version *: *//p' | head -1); new=$(plain "${new:-0-0}")
+                  newer "$have" "$new" || continue ;;
+            aur)  new=$(python3 -c 'import json,sys
+print(next((r["Version"] for r in json.loads(sys.argv[1] or "{}").get("results",[]) if r["Name"]==sys.argv[2]),""))' "$json" "$from" 2>/dev/null); new=$(plain "${new:-0-0}")
+                  newer "$have" "$new" || continue ;;
+            git)  new=$(GIT_TERMINAL_PROMPT=0 timeout 10 git ls-remote "$from" HEAD 2>/dev/null | cut -c1-40); [ -n "$new" ] || continue
+                  have=$(grep -oE 'g[0-9a-f]{7,}' <<<"$full" | tail -1); have=${have#g}
+                  [ -n "$have" ] && [[ $new != "$have"* ]] || continue; new=${new:0:7} ;;
+            tag)  new=$(GIT_TERMINAL_PROMPT=0 timeout 10 git ls-remote --tags --refs "$from" 2>/dev/null | sed 's#.*refs/tags/v\{0,1\}##' | grep -E '^[0-9]+(\.[0-9]+)+$' | sort -V | tail -1)
+                  newer "$have" "$new" || continue ;;
+        esac
+        echo "$p $full $new $from"
+    done <<<"$SOURCES"
+}
+
+case ${1:-} in list|guard|news) "$1" ;; *) sed -n '2,6p' "$0" | cut -c3-; exit 2 ;; esac
