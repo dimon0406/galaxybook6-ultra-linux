@@ -1,0 +1,18 @@
+# Settings window for Samsung Galaxy Book6. Everything goes through the Galaxy Book menu (galaxybook6-tray).
+pkgname=galaxybook6-settings
+pkgver=1.1
+pkgrel=1
+pkgdesc="Settings window for Samsung Galaxy Book6: screen, keyboard light, power, sleep, touchpad, camera"
+arch=(any)
+license=(MIT)
+depends=('galaxybook6-tray>=1.28' galaxybook6-ui gtk4 python-gobject python-cairo hicolor-icon-theme)
+optdepends=('noctalia-galaxybook6: icons, colours and font, watts of the whole laptop')
+source=(galaxybook6-settings widgets.py battery.py galaxybook6-settings.svg org.galaxybook6.Settings.desktop org.galaxybook6.Settings.service)
+sha256sums=(SKIP SKIP SKIP SKIP SKIP SKIP)
+package() {
+  install -Dm755 galaxybook6-settings "$pkgdir/usr/bin/galaxybook6-settings"
+  install -Dm644 -t "$pkgdir/usr/lib/galaxybook6-settings" widgets.py battery.py
+  install -Dm644 galaxybook6-settings.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/galaxybook6-settings.svg"
+  install -Dm644 org.galaxybook6.Settings.desktop "$pkgdir/usr/share/applications/org.galaxybook6.Settings.desktop"
+  install -Dm644 org.galaxybook6.Settings.service "$pkgdir/usr/share/dbus-1/services/org.galaxybook6.Settings.service"
+}

@@ -1,0 +1,13 @@
+[Unit]
+Description=Scale of the screen for programs without Wayland (Steam, Zoom)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/galaxybook6-xscale
+Restart=on-failure
+RestartSec=3
+Slice=background.slice
+
+[Install]
+WantedBy=graphical-session.target

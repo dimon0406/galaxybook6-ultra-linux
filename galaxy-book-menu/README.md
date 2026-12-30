@@ -1,6 +1,8 @@
-# Galaxy Book menu
+# Galaxy Book Settings and the tray menu
 
-A tray menu for the settings of the laptop. Works in Hyprland with Noctalia and in Plasma. English, or Russian if the system is.
+A window and a tray menu for the settings of the laptop. They work in Hyprland with Noctalia and in Plasma. English, or Russian if the system is.
+
+![Display](../docs/screenshots/display.png)
 
 * **Automatic brightness** of the laptop screen by the light sensor, with your correction remembered. What changed it, and when, is
   in `~/.local/state/galaxybook6-tray/correction.log`. External monitors are not touched.
@@ -19,6 +21,25 @@ A tray menu for the settings of the laptop. Works in Hyprland with Noctalia and 
 
 Settings: `~/.config/galaxybook6-tray.json`. The [light sensor](../light-sensor) is needed for the automatic parts.
 
+## The window
+
+**Galaxy Book Settings** in the launcher, or a right click on the icon (Hyprland with the patched [Noctalia](../noctalia); elsewhere it is the first line
+of the menu). Pages: Display, Keyboard, Power, Sleep & Lid, Touchpad & Mouse, Camera & Mic, System.
+
+* The brightness curve with your correction, light thresholds and levels of the keyboard light, what goes from the charger into the laptop and the battery.
+* **System**: did everything come back after sleep, and what was changed lately and where.
+* Every page can go back to standard: you see first what would change, and there is an undo.
+* Look: colours, light or dark, text size, density, opacity. Ctrl+F searches, Ctrl+B folds the side panel, Ctrl+1…7 open the pages.
+* The window has no settings of its own and does not run in the background. It asks the menu, which is started if it is not running.
+
+Parts that are not installed (autoscroll, camera, Fn keys) are not shown.
+
+| Sleep & Lid | The window itself |
+|---|---|
+| ![Sleep](../docs/screenshots/sleep.png) | ![App settings](../docs/screenshots/app.png) |
+
+**Not checked yet** with real external monitors, only on the laptop screen and with virtual ones.
+
 ## VRR in Hyprland
 
 The installer adds one line to `~/.config/hypr/hyprland.lua`, which loads `/usr/share/galaxybook6-tray/vrr.lua`. **VRR monitors**
@@ -34,7 +55,8 @@ with such a rule did nothing until the next config reload. With this file **Off*
 The menu offers its settings on the session bus, so that other programs change the same thing and see each other's changes:
 `org.galaxybook6.Tray`, `/org/galaxybook6/Settings`, interface `org.galaxybook6.Settings` with `Get(as) -> a{sv}`, `Set(s, v)` and
 the signal `Changed(a{sv})`. `Set` answers after the value has been written and read back from the kernel, or with an error that
-says why. For now: `charge-limit`. The Power tab of the patched [Noctalia](../noctalia) uses it.
+says why. Every setting of the menu is there, see the list in [service.py](galaxybook6-tray/service.py). The settings window and the Power tab of the
+patched [Noctalia](../noctalia) use it, so the charge limit is the same one everywhere. If the menu is not running, the bus starts it.
 
 ## More settings
 

@@ -20,7 +20,7 @@ authors and keeps its own license. Sources of other projects are not copied here
 | `hyprland`, `glass-theme` | meant to be used on top of the CachyOS package `cachyos-hypr-noctalia` | our files: MIT | our own files only, none of the CachyOS config |
 | `glass-theme/fonts` | [Onest](https://github.com/googlefonts/onest), The Onest Project Authors | SIL OFL 1.1, see `fonts/OFL.txt` | **a copy** of the font |
 | `glass-theme/wallpapers`, `palettes` | made for this theme | MIT | everything |
-| `galaxy-book-menu`, `power-button`, `crash-lock` | written here | MIT | everything |
+| `galaxy-book-menu`, `x11-scale`, `power-button`, `crash-lock` | written here | MIT | everything |
 
 ## Not included, because it may not be passed on
 

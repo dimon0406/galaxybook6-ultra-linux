@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Galaxy Book Settings
+Name[ru]=Настройки Galaxy Book
+Comment=Screen, keyboard light, power, sleep, touchpad and camera of the laptop
+Comment[ru]=Экран, подсветка клавиатуры, питание, сон, тачпад и камера ноутбука
+Exec=/usr/bin/galaxybook6-settings
+Icon=galaxybook6-settings
+Categories=Settings;HardwareSettings;GTK;
+Keywords=brightness;vrr;refresh;charge;battery;fan;backlight;autoscroll;яркость;подсветка;зарядка;вентилятор;
+StartupNotify=true
+DBusActivatable=true

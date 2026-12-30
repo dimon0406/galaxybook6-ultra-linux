@@ -68,14 +68,15 @@ hl.on("window.open", function(w)
     if not w or w.class ~= "zoom" or not w.floating or not w.monitor then return end
     for _, t in ipairs(MINE) do if (w.title or ""):find(t) then return end end
     local k = w.monitor.scale                   -- Zoom counts in pixels, Hyprland in scaled points
-    local pw, ph = w.size.x * k, w.size.y * k
-    if pw < 500 or pw > 900 or ph < 100 or ph > 260 then return end
+    local strip = function(x, y) return x >= 500 and x <= 900 and y >= 100 and y <= 260 end
+    -- x11-scale tells Zoom the scale of the screen, and then the strip is 638x155 in the points of Hyprland; without it, in pixels
+    if not strip(w.size.x * k, w.size.y * k) and not strip(w.size.x, w.size.y) then return end
     for _, x in ipairs(hl.get_windows()) do if x.class == "zoom" and (x.title == "Meeting" or x.title == "as_toolbar") then return end end
     local f = io.open(SIZE)
     local ux, uy = (f and f:read("a") or ""):match("^(%d+) (%d+)")
     if f then f:close() end
     local a, m = w.address, w.monitor
-    local own = { x = w.size.x, y = w.size.y, full = pw * 0.8025 / k, at = { x = w.at.x, y = w.at.y } }   -- the strip and Zoom's own growth: 638x155 -> 638x512
+    local own = { x = w.size.x, y = w.size.y, full = w.size.x * 0.8025, at = { x = w.at.x, y = w.at.y } }   -- the strip and Zoom's own growth: 638x155 -> 638x512
     local want = { x = math.min(tonumber(ux) or own.x, m.width / k * 0.95), y = math.min(tonumber(uy) or own.full, m.height / k * 0.9) }
     previews[a] = { own = own, want = want }
     local function fit()

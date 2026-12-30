@@ -1,15 +1,16 @@
 # Tray menu for Samsung Galaxy Book6 settings (Plasma, Hyprland or Mango with Noctalia).
 pkgname=galaxybook6-tray
-pkgver=1.26
+pkgver=1.28
 pkgrel=1
 pkgdesc="Tray menu for Samsung Galaxy Book6 settings (VRR, profile, keyboard light, charge limit, camera, RTX status)"
 arch=(any)
 license=(MIT)
 depends=(python mesa vulkan-intel python-gobject polkit upower power-profiles-daemon hicolor-icon-theme galaxybook6-ui gtk4-layer-shell)
-optdepends=('iio-sensor-proxy: keyboard light by ambient light sensor'
+optdepends=('libpulse: the microphone switch follows other programs at once'
+            'iio-sensor-proxy: keyboard light by ambient light sensor'
             'wlr-randr: VRR switch in Mango' 'kscreen: VRR switch in Plasma' 'galaxybook6-vcam: virtual camera')
-source=(galaxybook6-tray igpu-run helper org.galaxybook6.tray.policy galaxybook6-tray.svg galaxybook6-tray.desktop galaxybook6-tray-awake.svg awake-dialog vrr.lua)
-sha256sums=(SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP)
+source=(galaxybook6-tray igpu-run helper org.galaxybook6.tray.policy galaxybook6-tray.svg galaxybook6-tray.desktop galaxybook6-tray-awake.svg awake-dialog vrr.lua service.py org.galaxybook6.Tray.service)
+sha256sums=(SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP)
 package() {
   install -Dm755 galaxybook6-tray "$pkgdir/usr/bin/galaxybook6-tray"
   install -Dm755 igpu-run "$pkgdir/usr/bin/igpu-run"
@@ -19,6 +20,9 @@ package() {
   install -Dm644 galaxybook6-tray-awake.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/galaxybook6-tray-awake.svg"
   install -Dm644 vrr.lua "$pkgdir/usr/share/galaxybook6-tray/vrr.lua"
   install -Dm755 awake-dialog "$pkgdir/usr/lib/galaxybook6-tray/awake-dialog"
+  install -Dm644 service.py "$pkgdir/usr/lib/galaxybook6-tray/service.py"
+  install -Dm644 org.galaxybook6.Tray.service "$pkgdir/usr/share/dbus-1/services/org.galaxybook6.Tray.service"
   install -Dm644 galaxybook6-tray.desktop "$pkgdir/usr/share/applications/galaxybook6-tray.desktop"
+  echo NoDisplay=true >> "$pkgdir/usr/share/applications/galaxybook6-tray.desktop"      # the launcher shows Galaxy Book Settings
   install -Dm644 galaxybook6-tray.desktop "$pkgdir/etc/xdg/autostart/galaxybook6-tray.desktop"
 }

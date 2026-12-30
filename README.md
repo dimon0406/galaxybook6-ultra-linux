@@ -1,8 +1,12 @@
 # Samsung Galaxy Book6 Ultra on Linux
 
-<!-- Screenshots go here: put the files into docs/screenshots and add lines like
-![Galaxy Book menu](docs/screenshots/menu.png)
--->
+![Galaxy Book Settings: display](docs/screenshots/display.png)
+
+| Power | Keyboard light |
+|---|---|
+| ![Power page](docs/screenshots/power.png) | ![Keyboard page](docs/screenshots/keyboard.png) |
+
+The pictures are from a virtual machine, the numbers in them are made up.
 
 Fixes and extras that make a Galaxy Book6 Ultra (Intel Panther Lake, NVIDIA RTX) pleasant to use with
 **CachyOS, Hyprland and Noctalia**. Every part has its own folder with `install.sh` and `uninstall.sh`, so you can take
@@ -41,11 +45,12 @@ model and ask before going on.
 | [crash-lock](crash-lock) | If Hyprland or Noctalia crashes (dock, lid, sleep), the desktop comes back **locked** | Hyprland, Noctalia |
 | [light-sensor](light-sensor) | The ambient light sensor works | a file from Samsung |
 | [power-profiles](power-profiles) | performance, balanced and power-saver also set the CPU governor and the mode of the Samsung firmware, and keep it after sleep. Your choice survives a restart and a power cut. With [measurements](power-profiles#measured) | |
-| [galaxy-book-menu](galaxy-book-menu) | Tray menu: automatic brightness, keyboard light, fan mode, charge limit, stay awake, screen rate, VRR per monitor, what keeps the NVIDIA card awake | |
+| [galaxy-book-menu](galaxy-book-menu) | **Galaxy Book Settings**, a window with everything in one place, and a tray menu: automatic brightness, keyboard light, power profile, charge limit, stay awake, screen rate, VRR per monitor, what keeps the NVIDIA card awake | |
 | [autoscroll](autoscroll) | Hold the wheel and move the mouse to scroll, as in Windows. Pauses in games | |
 | [noctalia](noctalia) | Patched Noctalia: workspace overview that follows the fingers, a tab with shortcuts and your own buttons, lock and lid fixes | |
 | [hyprland](hyprland) | Hyprland config: gestures, 5 workspaces per monitor, windows that find their way back after undocking, hiding windows | cachyos-hypr-noctalia, best with noctalia |
 | [monitors](monitors) | Monique, a graphical monitor configurator, with fixes for new monitors, scales and gaps; Super+P and Fn+F4 open a menu: laptop only, mirror, extend, external only | cachyos-hypr-noctalia |
+| [x11-scale](x11-scale) | Programs without Wayland (Steam, Zoom) follow the scale of the screen, games keep the real resolution | Hyprland |
 | [glass-theme](glass-theme) | The Glass look: 6 palettes, 12 wallpapers, font | cachyos-hypr-noctalia |
 
 **Sleep, lid and dock** have no folder of their own: the fixes are in `fingerprint` (reader after sleep), `fn-keys`
@@ -74,7 +79,7 @@ Want everything? Run this from the repository folder:
 ```sh
 bash -c '
 for part in camera fn-keys mic-led fingerprint power-button light-sensor power-profiles noctalia \
-            galaxy-book-menu autoscroll glass-theme hyprland monitors crash-lock; do
+            galaxy-book-menu autoscroll glass-theme hyprland monitors x11-scale crash-lock; do
     echo "=== $part"
     (cd "$part" && ./install.sh) || { echo "Stopped at $part, the parts after it were not installed."; exit 1; }
 done
@@ -136,6 +141,8 @@ divides the power; the limits are not changed here. Clocks and details: [power-p
 * Going to sleep takes about 3 seconds longer because of the NVIDIA driver. This is not changed.
 * `hyprctl reload` by hand in the first 2 seconds after wake-up can crash Hyprland 0.57.2. `crash-lock` keeps the screen
   locked in that case.
+* X11 has one scale for all screens, so with [x11-scale](x11-scale) an X11 program has the right size on the external screens and not on the laptop
+  screen next to them.
 * Holding the power button for 5 seconds and the Fn keys were checked on this model only.
 
 ## Secure Boot
@@ -162,6 +169,9 @@ built, installed and removed on a clean CachyOS, and the Hyprland config was run
 The laptop itself runs the owner's own builds of the same fixes, not these files. A virtual machine has no Samsung hardware,
 so the camera, the light sensor, the Fn keys, the microphone light and the fingerprint reader were confirmed with those builds
 only. The code is meant to be the same, but the cleaned-up packages have not been run on a real Galaxy Book yet.
+
+**Not checked with real external monitors yet**: Galaxy Book Settings, the menu 1.28, `x11-scale` and the new rule for the Zoom preview run on the
+laptop with its own screen. How they behave with a dock was tried with virtual monitors only.
 
 ## Licenses
 

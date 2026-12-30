@@ -1,0 +1,1327 @@
+#!/usr/bin/python3 -I
+"""Galaxy Book settings.
+
+Only a window: it reads and changes everything through the Galaxy Book menu (org.galaxybook6.Tray, see service.py there) and keeps
+no settings of its own. If the menu is not running, the bus starts it. Closed, it is gone; hidden, it does nothing.
+
+The look of the window itself is in ~/.config/galaxybook6-settings.json.
+
+galaxybook6-settings [display | keyboard | power | sleep | mouse | camera | system | app]
+"""
+import json, math, os, re, subprocess, sys, time
+os.environ.setdefault('GSK_RENDERER', 'gl')           # with Vulkan GTK opens the NVIDIA card and keeps it awake
+sys.path.insert(0, os.environ.get('GB6_SETTINGS_LIB') or '/usr/lib/galaxybook6-settings')
+from widgets import *
+from gi.repository import Gio, Graphene
+import battery
+
+ID, PATH = 'org.galaxybook6.Settings', '/org/galaxybook6/Settings'
+TRAY = ('org.galaxybook6.Tray', '/org/galaxybook6/Settings', 'org.galaxybook6.Settings')
+STATE = os.path.join(GLib.get_user_state_dir(), 'galaxybook6-settings.json')
+VT = GLib.Variant
+PAGES = [('display', 'sun', tr('Display', 'Экран')), ('keyboard', 'keyboard', tr('Keyboard', 'Клавиатура')), ('power', 'bolt', tr('Power', 'Питание')),
+         ('sleep', 'moon', tr('Sleep & Lid', 'Сон и крышка')), ('mouse', 'mouse', tr('Touchpad & Mouse', 'Тачпад и мышь')),
+         ('camera', 'camera', tr('Camera & Mic', 'Камера и микрофон')), ('system', 'info-circle', tr('System', 'Система')), ('app', 'settings', tr('App settings', 'Настройки приложения'))]
+LAPTOP = PAGES[:-2]                                    # the sections that can go back to standard
+PROFILE = {'power-saver': tr('Power Saver', 'Экономия'), 'balanced': tr('Balanced', 'Баланс'), 'performance': tr('Performance', 'Мощность')}
+VRR = {0: tr('Off', 'Выключен'), 2: tr('Full screen', 'Весь экран'), 1: tr('Always', 'Всегда')}
+MODE = {'two': tr('Two levels', 'Два уровня'), 'match': tr('Match light', 'По свету')}
+KEY = {'lock': tr('Lock', 'Блокировка'), 'sleep': tr('Sleep', 'Сон'), 'nothing': tr('Nothing', 'Ничего')}
+SPEED = {'slow': tr('Slow', 'Медленно'), 'normal': tr('Normal', 'Обычно'), 'fast': tr('Fast', 'Быстро')}
+WHEEL = {'hold': tr('Hold the wheel', 'Удержанием'), 'click': tr('Click the wheel', 'Нажатием')}
+ON = {True: tr('on', 'вкл.'), False: tr('off', 'выкл.')}
+BUILT_IN = tr('Built-in screen', 'Встроенный экран')
+CUSTOM = tr('Custom…', 'Своё…')
+seconds = lambda t: tr('Never', 'Никогда') if not t else ' '.join(x for x in ((tr(f'{t // 60} min', f'{t // 60} мин') if t >= 60 else ''), (tr(f'{t % 60} s', f'{t % 60} с') if t % 60 else '')) if x)
+signed = lambda n: f'{n:+.0f}%'.replace('-', '−') if n else '0%'
+
+
+def span(s):
+    """Minutes and hours of a rest time."""
+    m = max(1, round(s / 60))
+    return tr(f'{m} min', f'{m} мин') if m < 60 else tr(f'{m // 60} h {m % 60} min', f'{m // 60} ч {m % 60} мин')
+
+
+def awake_words(m):
+    return tr('off', 'выкл.') if m < 0 else tr('until turned off', 'пока не выключу') if not m else tr(f'{m} min', f'{m} мин')
+
+
+# How the list of changes calls a setting, and its values
+LOG = {'bright-auto': (tr('Automatic brightness', 'Автояркость'), ON.get), 'bright-shift': (tr('Brightness correction', 'Поправка яркости'), signed),
+       'refresh-rate': (tr('Refresh rate', 'Частота экрана'), lambda n: tr(f'{n} Hz', f'{n} Гц')), 'vrr': ('VRR', VRR.get),
+       'vrr-monitors': (tr('VRR screens', 'Экраны с VRR'), lambda v: ', '.join(v) or tr('none', 'нет')),
+       'kbd-auto': (tr('Automatic keyboard light', 'Автоподсветка клавиатуры'), ON.get), 'kbd-mode': (tr('Keyboard light mode', 'Режим подсветки'), MODE.get),
+       'kbd-off': (tr('Keyboard light turns off after', 'Подсветка гаснет через'), seconds),
+       **{k: (tr('Keyboard light levels', 'Уровни подсветки'), lambda v: ' · '.join(map(str, v))) for k in ('kbd-levels', 'kbd-m-levels')},
+       **{k: (t, lambda n: tr(f'{n} lx', f'{n} лк')) for k, t in (('kbd-dark', tr('Dark below', 'Темно ниже')), ('kbd-light', tr('Light above', 'Светло выше')),
+          ('kbd-m-dark', tr('Dark below', 'Темно ниже')), ('kbd-m-lamp', tr('Lamp above', 'Лампа выше')), ('kbd-m-light', tr('Bright above', 'Ярко выше')))},
+       'profile': (tr('Power profile', 'Профиль питания'), PROFILE.get), 'charge-limit': (tr('Charge limit', 'Лимит зарядки'), lambda n: f'{n}%'),
+       'usb-charging': (tr('USB charging while off', 'Зарядка по USB в выключенном'), ON.get), 'lid-power-on': (tr('Turn on with the lid', 'Включение от крышки'), ON.get),
+       'power-key': (tr('Power button', 'Кнопка питания'), KEY.get), 'mic': (tr('Microphone', 'Микрофон'), ON.get), 'camera': (tr('Camera', 'Камера'), ON.get),
+       'touchpad': (tr('Touchpad', 'Тачпад'), ON.get), 'virtual-camera': (tr('Virtual camera', 'Виртуальная камера'), ON.get),
+       'autoscroll': (tr('Autoscroll', 'Автоскролл'), ON.get), 'autoscroll-speed': (tr('Autoscroll speed', 'Скорость автоскролла'), SPEED.get),
+       'autoscroll-mode': (tr('Autoscroll starts', 'Автоскролл включается'), WHEEL.get), 'autoscroll-cursor': (tr('Arrow cursor', 'Курсор-стрелка'), ON.get),
+       'awake': (tr('Stay awake', 'Не спать'), awake_words), 'awake-screen-off': (tr('Screen may turn off', 'Экран может гаснуть'), ON.get),
+       'awake-lid': (tr('Awake with the lid closed', 'Не спать с закрытой крышкой'), ON.get),
+       'kbd-level': (tr('Keyboard light level', 'Уровень подсветки'), lambda n: tr(f'level {n}', f'уровень {n}') if n else tr('off', 'выкл.')),
+       'tray-left': (tr('Left click on the icon', 'Левый щелчок по значку'), {'menu': tr('Menu', 'Меню'), 'window': tr('This window', 'Это окно')}.get),
+       'tray-right': (tr('Right click on the icon', 'Правый щелчок по значку'), {'sections': tr('Sections', 'Разделы'), 'menu': tr('Menu', 'Меню')}.get)}
+WHO = {'panel': 'Super+X', 'settings': tr('this window', 'это окно'), 'menu': tr('Galaxy Book menu', 'меню Galaxy Book'), 'brightness': tr('brightness keys', 'клавиши яркости'),
+       'fn': tr('Fn key', 'клавиша Fn'), 'timer': tr('time is up', 'время вышло')}
+
+
+def said(key, val):
+    """A value in words."""
+    try:
+        return LOG[key][1](val) or str(val)
+    except (KeyError, TypeError):
+        return str(val)
+
+
+# ---- pictures
+class Curve(Gtk.DrawingArea):
+    """Brightness against the light in the room: dashed without the correction, solid with it, the dot is now."""
+    def __init__(self):
+        super().__init__(content_height=196, hexpand=True)
+        self.points, self.shift, self.lux, self.now, self.on = [], 0, None, None, True
+        self.set_draw_func(self.draw)
+        DRAWN.append(self)
+
+    def put(self, **k):
+        if any(getattr(self, n) != v for n, v in k.items()):
+            self.__dict__.update(k)
+            self.queue_draw()
+
+    def draw(self, _, c, w, h):
+        text, small = painter(self, c), FONT[0] + ' 9.5'
+        L, B, T, R = 46, 26, 12, 14
+        X, Y = (lambda lux: L + (w - L - R) * math.log10(1 + lux) / 4), (lambda v: T + (h - T - B) * (1 - v / 100))
+        fit = lambda v, s: max(5, min(100, v + s))
+        for v in (0, 50, 100):
+            c.set_source_rgba(*rgb(C['fg'], .12))
+            c.set_line_width(1)
+            c.move_to(L, Y(v))
+            c.line_to(w - R, Y(v))
+            c.stroke()
+            text(f'{v}%', L - 8, Y(v), small, .72, 1)
+        for lux, s in ((.6, tr('Dark', 'Темно')), (12, tr('Lamp', 'Лампа')), (150, tr('Room', 'Комната')), (3000, tr('Daylight', 'День'))):
+            text(s, X(lux), h - 9, small, .72, .5)
+        if not self.points:
+            return
+        c.set_line_join(1)
+        c.set_line_cap(1)
+        for s, col, wd, dash in ((0, rgb(C['fg'], .38), 1.5, [4, 5]), (self.shift, rgb(C['accent'], 1 if self.on else .4), 3, [])):
+            if dash and not self.shift:
+                continue
+            for i, (lux, v) in enumerate(self.points):
+                (c.line_to if i else c.move_to)(X(lux), Y(fit(v, s)))
+            c.set_source_rgba(*col)
+            c.set_line_width(wd)
+            c.set_dash(dash)
+            c.stroke()
+        c.set_dash([])
+        if self.lux is not None and self.on:
+            v = next((v for lux, v in self.points if lux >= self.lux), self.points[-1][1])
+            for r, al in ((11, .25), (6, 1)):
+                c.set_source_rgba(*rgb(C['accent'], al))
+                c.new_path()
+                c.arc(X(min(self.lux, 9999)), Y(fit(v, self.shift)), r, 0, 2 * math.pi)
+                c.fill()
+
+
+class Stream(Gtk.DrawingArea):
+    """Where the watts go. The thicker the band, the more of them. No plug without a charger."""
+    TALL, R = 176, 25
+
+    def __init__(self):
+        super().__init__(content_height=self.TALL, hexpand=True, valign=CENTER)
+        self.b, self.phase = None, 0.0
+        self.set_draw_func(self.draw)
+        DRAWN.append(self)
+
+    def show(self, b):
+        self.b = b
+        self.queue_draw()
+
+    def step(self):
+        """One frame of the slow movement; on battery nothing moves."""
+        if self.b and self.b['plugged'] and animated():
+            self.phase += 1.4
+            self.queue_draw()
+            return True
+        return False
+
+    def draw(self, _, c, w, h):
+        b = self.b
+        if not b:
+            return
+        text, font, small, icons = painter(self, c), FONT[0], FONT[0] + ' 10', ICONFONT[0] + ' 17'
+        wide = lambda x: 9.0 if x is None else max(4.0, min(28.0, 3 + x * .3))
+        way, sysw, bat = b['way'] if b['known'] else 0, b['system'], b['watts']
+        about = lambda x: '…' if x is None else f'{"~" if b["estimated"] else ""}{x:.0f} W'
+        plug = ('plug', about(None if sysw is None else max(0, sysw + bat * way)), tr('Charger', 'Зарядка'))
+        node = ('battery-charging' if way > 0 else 'battery-2', f'{"+" if way > 0 else "−"}{bat:.0f} W', tr('Battery', 'Батарея'))
+        lap = ('device-laptop', about(sysw), tr('System', 'Система'))
+        if not b['plugged']:
+            left, right, links = [node], [lap], [(0, 0, bat, 'accent')]
+        elif way > 0:
+            left, right, links = [plug], [lap, node], [(0, 0, sysw, 'fg'), (0, 1, bat, 'accent')]
+        elif way < 0:
+            left, right, links = [plug, node], [lap], [(0, 0, None if sysw is None else max(0, sysw - bat), 'fg'), (1, 0, bat, 'accent')]
+        else:
+            left, right, links = [plug], [lap], [(0, 0, sysw, 'fg')]
+        r = self.R
+        ys = lambda n: [h / 2] if n == 1 else [h * .25, h * .75]
+        yl, yr = ys(len(left)), ys(len(right))
+        lw, x0, x1 = 78, 78 + r, w - 92 - r                     # words on both sides, the bands between the circles
+        c.set_line_cap(1)
+        size = [wide(x[2]) for x in links]
+        for (i, j, _, col), t, n in zip(links, size, range(9)):
+            many_l, many_r = len(links) > 1 and len(left) == 1, len(links) > 1 and len(right) == 1
+            off = (-size[1] / 2, size[0] / 2)[n] if len(links) > 1 else 0         # two bands lie side by side where they meet
+            a, z, m = yl[i] + off * many_l, yr[j] + off * many_r, (x0 + x1) / 2
+            path = lambda: (c.move_to(x0, a), c.curve_to(m, a, m, z, x1, z))
+            c.set_dash([])
+            c.set_line_width(t)
+            c.set_source_rgba(*rgb(C[col], .95 if col == 'accent' else .42))
+            path()
+            c.stroke()
+            if b['plugged']:                                    # a lighter spot that travels along the band
+                c.set_line_width(max(2, t * .34))
+                c.set_source_rgba(*rgb(C['bg'] if col == 'accent' else C['fg'], .34))
+                c.set_dash([16, 74], -self.phase)
+                path()
+                c.stroke()
+                c.set_dash([])
+        for side, nodes, yy, x in ((0, left, yl, x0), (1, right, yr, x1)):
+            for (icon, watts, what), y in zip(nodes, yy):
+                c.set_source_rgba(*rgb(C['card']))
+                c.new_path()
+                c.arc(x, y, r, 0, 2 * math.pi)
+                c.fill_preserve()
+                c.set_source_rgba(*rgb(C['accent'] if icon.startswith('battery') else C['fg'], .55 if icon.startswith('battery') else .28))
+                c.set_line_width(1.5)
+                c.stroke()
+                text(ICONS.get(icon, ''), x, y, icons, 1, .5)
+                tx = x + (r + 12 if side else -r - 12)
+                text(watts, tx, y - 9, font + ' Semi-Bold 13', 1, 0 if side else 1)
+                text(what, tx, y + 11, small, .76, 0 if side else 1)
+
+
+class Level(Gtk.DrawingArea):
+    """The charge, with the charge limit marked on the bar."""
+    def __init__(self):
+        super().__init__(content_height=44, hexpand=True)
+        self.now, self.limit = 0, 100
+        self.set_draw_func(self.draw)
+        DRAWN.append(self)
+
+    def show(self, now, limit):
+        if (now, limit) != (self.now, self.limit):
+            self.now, self.limit = now, limit
+            self.queue_draw()
+
+    def draw(self, _, c, w, h):
+        text, y, m = painter(self, c), 12, 5
+        X = lambda p: m + (w - 2 * m) * p / 100
+        c.set_line_cap(1)
+        c.set_line_width(10)
+        for p, col in ((100, rgb(C['fg'], .16)), (self.now, rgb(C['accent']))):
+            if p:
+                c.set_source_rgba(*col)
+                c.move_to(X(0), y)
+                c.line_to(X(p), y)
+                c.stroke()
+        if self.limit < 100:
+            x = X(self.limit)
+            c.set_line_width(7)                                 # a gap in the bar, and the mark in it
+            c.set_source_rgba(*rgb(C['card']))
+            c.set_line_cap(0)
+            c.move_to(x, y - 6)
+            c.line_to(x, y + 6)
+            c.stroke()
+            c.set_line_cap(1)
+            c.set_line_width(2.5)
+            c.set_source_rgba(*rgb(C['fg']))
+            c.move_to(x, y - 9)
+            c.line_to(x, y + 9)
+            c.stroke()
+            text(tr(f'Limit {self.limit}%', f'Лимит {self.limit}%'), x, h - 9, FONT[0] + ' 10', .8, .5)
+
+
+# ---- the window
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=ID)
+        self.v, self.binds, self.pending, self.alive, self.win, self.found = {}, [], {}, False, None, []
+        a = Gio.SimpleAction.new('page', GLib.VariantType('s'))
+        a.connect('activate', lambda _, v: self.show_window(v.get_string()))
+        self.add_action(a)
+        try:
+            self.st = json.load(open(STATE))
+        except (OSError, ValueError):
+            self.st = {}
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        self.look = Look()
+        self.bus = self.get_dbus_connection()
+        self.bus.signal_subscribe(TRAY[0], TRAY[2], 'Changed', TRAY[1], None, Gio.DBusSignalFlags.NONE, lambda c, s, p, i, n, a: self.take(a.unpack()[0]))
+        Gio.bus_watch_name_on_connection(self.bus, TRAY[0], Gio.BusNameWatcherFlags.NONE, lambda *a: self.there(True), lambda *a: self.there(False))
+
+    first = ''
+
+    def do_activate(self):
+        self.show_window(self.first)
+
+    # ---- the service
+    def there(self, up):
+        self.alive = up
+        if up and self.win:
+            self.get()
+
+    def call(self, method, args, done, wait=120000):
+        """The bus starts the menu if it is not running."""
+        def end(c, r):
+            try:
+                done(c.call_finish(r).unpack(), None)
+            except GLib.Error as e:
+                Gio.DBusError.strip_remote_error(e)
+                done(None, e.message)
+        self.bus.call(*TRAY, method, args, None, Gio.DBusCallFlags.NONE, wait, None, end)
+
+    def get(self, keys=(), start=True):
+        if not start and not self.alive:                        # looking must not bring back a menu that was closed on purpose
+            return
+
+        def done(r, err):
+            if err:
+                self.toast(tr('The Galaxy Book menu does not answer: ', 'Меню Galaxy Book не отвечает: ') + err)
+            else:
+                for k in keys:
+                    if k not in r[0]:
+                        self.v.pop(k, None)
+                self.v.update(r[0])
+                self.refresh({*keys, *r[0]})                    # what is missing too: its card goes away
+        self.call('Get', VT('(as)', (list(keys),)), done, 20000)
+
+    def take(self, values):
+        self.v.update(values)
+        self.refresh(values)
+
+    def refresh(self, keys):
+        for ks, fn in list(self.binds):
+            if not ks or any(k in keys for k in ks):
+                if not any(self.pending.get(k) for k in ks):
+                    fn()
+
+    def bind(self, keys, fn):
+        """fn runs when one of the values changes, and once now if there are values."""
+        self.binds.append((keys, fn))
+        if self.v:
+            fn()
+
+    def set(self, key, val, sig, then=None, how=None):
+        """how: the correction goes with the way it was moved, for the log."""
+        self.pending[key] = self.pending.get(key, 0) + 1
+
+        def done(r, err):
+            self.pending[key] -= 1
+            if err:
+                self.toast(LOG[key][0] + ': ' + err if key in LOG else err, bad=True)
+            else:
+                self.v[key] = val
+            self.refresh([key])
+            if then:
+                then(err)
+        self.call('Set', VT('(sv)', (key, VT(sig, val)) if how is None else (key + '-by', VT('(is)', (val, how)))), done)
+
+    # ---- pieces of a page
+    def row(self, title, desc='', ctl=None, first=False, icon=None, page=None):
+        t = box(V, 3, lab(title, 't', wrap=True), hexpand=True, valign=CENTER)
+        t.desc = lab(desc, 'd', wrap=True, visible=bool(desc))
+        t.append(t.desc)
+        left = box(H, 14, ic(icon, valign=CENTER), t) if icon else t
+        r = box(V, 0, Fit(left, ctl, hexpand=True) if ctl else left, cls='row' + ('' if first else ' line'))
+        r.desc = t.desc
+        self.found.append((page or self.making, title, desc, r))
+        return r
+
+    def card(self, title, desc, *kids, ctl=None):
+        c = box(V, 0, cls='card')
+        c.desc = lab(desc, 'd', wrap=True, margin_top=3, visible=bool(desc))
+        words = box(V, 0, lab(title, 'h2', wrap=True), c.desc, hexpand=True, valign=CENTER)
+        head = Fit(words, ctl) if ctl else words
+        head.set_margin_bottom(12)
+        c.append(head)
+        for k in kids:
+            if k:
+                c.append(k)
+        self.found.append((self.making, title, desc, c))
+        return c
+
+    def say(self, l, text):
+        l.set_label(text)
+        l.set_visible(bool(text))
+
+    def switch(self, key, words, keys=(), able=None):
+        s = name(Gtk.Switch(valign=CENTER, halign=END), words)
+        guard = []
+
+        def moved(s, on):
+            if not guard:
+                self.set(key, on, 'b')
+            return False
+        s.connect('state-set', moved)
+
+        def show():
+            guard.append(1)
+            s.set_sensitive(key in self.v and (able is None or able()))
+            s.set_active(bool(self.v.get(key)))
+            guard.pop()
+        self.bind((key, *keys), show)
+        return s
+
+    def seg(self, key, sig, words, icons=None, grow=False):
+        """words: {value: name}"""
+        s = Seg([(v, t, *((icons[v],) if icons else ())) for v, t in words.items()], lambda v: self.set(key, v, sig), grow)
+        self.bind((key,), lambda: (s.set_sensitive(key in self.v), s.show(self.v.get(key))))
+        name(s, LOG[key][0])
+        return s
+
+    def custom(self, words, lo, hi, unit, take):
+        """A small button with a number to type in."""
+        n = Gtk.SpinButton.new_with_range(lo, hi, 1)
+        n.set_numeric(True)
+        pop = Gtk.Popover()
+        go = lambda *_: (n.update(), pop.popdown(), take(n.get_value_as_int()))
+        n.connect('activate', go)
+        pop.set_child(box(H, 8, n, lab(unit, 'd'), btn(tr('Set', 'Задать'), go, 'q main')))
+        m = Gtk.MenuButton(label=words, popover=pop, valign=CENTER, halign=START)
+        m.add_css_class('q')
+        m.spin = n
+        return m
+
+    def fold(self, words, key, *kids, cards=(), keys=(), on=None):
+        """What belongs to a function that can be off."""
+        f = Fold(words, *kids, cards=[c for c in cards if c])
+        self.bind((key, *keys), lambda: f.show(bool(on() if on else self.v.get(key))))
+        return f
+
+    # ---- Display
+    def make_display(self):
+        big, lux, curve, val = lab('', 'big'), lab('', 'd'), Curve(), lab('', 'v', width_chars=5, xalign=1)
+        shift = Slide(-50, 50, lambda n: self.set('bright-shift', n, 'i', how=shift.how), zero=0, words=tr('Brightness correction', 'Поправка яркости'))
+        shift.live = lambda x: (val.set_label(signed(x)), curve.put(shift=round(x)))
+        reset = btn(tr('Reset', 'Сбросить'), lambda: self.set('bright-shift', 0, 'i', how='reset'))
+        head = self.row(tr('Automatic brightness', 'Автояркость'), tr('Follows the light in the room. External monitors are not touched.', 'Следует за светом в комнате. Внешние мониторы не трогает.'),
+                        self.switch('bright-auto', tr('Automatic brightness', 'Автояркость'), ('light-sensor',), lambda: self.v.get('light-sensor')), True)
+        now = box(V, 0, big, lab(tr('screen now', 'экран сейчас'), 'd'), lux, valign=CENTER, width_request=130)
+        corr = self.row(tr('Correction', 'Поправка'), tr('Moves the curve up or down. The brightness keys and the slider in the panel do the same.',
+                                                        'Сдвигает кривую вверх или вниз. Клавиши яркости и ползунок в панели делают то же самое.'))
+        corr.append(box(H, 14, shift, val, reset, margin_top=8))
+        top = box(V, 0, head, self.fold(tr('Brightness now, curve and correction', 'Яркость сейчас, кривая и поправка'), 'bright-auto', box(H, 22, now, curve, margin_top=4, margin_bottom=10), corr), cls='card')
+
+        def show():
+            on = bool(self.v.get('bright-auto'))
+            b, l = self.v.get('brightness'), self.v.get('light')
+            big.set_label('—' if b is None else f'{b}%')
+            lux.set_label(tr('light sensor not found', 'датчик света не найден') if not self.v.get('light-sensor') else tr('not in use', 'не используется') if l is None else
+                          tr(f'{l:.0f} lx in the room', f'{l:.0f} лк в комнате'))
+            shift.set_sensitive(on)
+            reset.set_sensitive(on and bool(self.v.get('bright-shift')))
+            shift.show(self.v.get('bright-shift', 0))
+            curve.put(points=self.v.get('curve', []), lux=l, on=on)
+        self.bind(('bright-auto', 'bright-shift', 'brightness', 'light', 'curve', 'light-sensor'), show)
+
+        rate = Seg([], lambda n: self.set('refresh-rate', n, 'i'), True)
+        rows, vrows = box(V, 0), box(V, 0)
+        vrr = self.seg('vrr', 'i', VRR, grow=True)
+        c1 = self.card(tr('Refresh rate', 'Частота экрана'), tr('How often the built-in screen draws. A lower rate saves power.', 'Как часто рисует встроенный экран. Меньше частота - меньше расход.'), rate, rows)
+        c2 = self.card(tr('Variable refresh rate (VRR)', 'Переменная частота (VRR)'), tr('The screen waits for the picture: no tearing.', 'Экран ждёт готовую картинку: без разрывов.'), vrr, self.fold(tr('Screens that use it', 'На каких экранах'), 'vrr', vrows))
+
+        def screens():
+            rates = self.v.get('refresh-rates', [])
+            rate.set_visible(bool(rates))
+            rate.fill([(n, tr(f'{n} Hz', f'{n} Гц')) for n in sorted(rates)])
+            rate.show(self.v.get('refresh-rate'))
+            rate.set_sensitive(len(rates) > 1)
+            kde = self.v.get('desktop') != 'hypr'
+            clear(rows)
+            clear(vrows)
+            mark = len(self.found)
+            for m in self.v.get('screens', []):
+                title = BUILT_IN if m['built-in'] else m['name']
+                lo, hi, hz = m.get('vrr-from', 0), m.get('vrr-to', 0), m['rate']
+                size = f'{m["width"]} × {m["height"]}'
+                if not m['vrr']:
+                    span_ = tr('cannot do VRR', 'не умеет VRR')
+                elif hi:
+                    span_ = tr(f'VRR {lo}–{hi} Hz', f'VRR {lo}–{hi} Гц')
+                elif lo:
+                    span_ = tr(f'no VRR at {hz} Hz', f'в режиме {hz} Гц VRR не работает')
+                else:
+                    span_ = tr('VRR range unknown', 'диапазон VRR неизвестен')
+                rows.append(self.row(title, size + ', ' + span_, lab(tr(f'{m["rate"]} Hz now', f'сейчас {m["rate"]} Гц'), 't'), icon='device-laptop' if m['built-in'] else 'device-desktop'))
+                s = Gtk.Switch(valign=CENTER, halign=END, active=m['name'] in self.v.get('vrr-monitors', []) or kde and m['vrr'], sensitive=m['vrr'] and not kde)
+                name(s, 'VRR: ' + title)
+                s.connect('state-set', lambda s, on, n=m['name']: self.vrr_screen(n, on))
+                vrows.append(self.row(title, tr('Cannot do VRR.', 'Не умеет VRR.') if not m['vrr'] else
+                                      tr(f'{lo}–{hi} Hz now, at {hz} Hz.', f'Сейчас {lo}–{hi} Гц, при {hz} Гц.') if hi else
+                                      tr(f'Does not work at {hz} Hz: this screen needs more than {lo} Hz.', f'При {hz} Гц не работает: этому экрану нужно больше {lo} Гц.') if lo else
+                                      tr('The screen does not tell its range.', 'Экран не сообщает свой диапазон.'), s,
+                                      icon='device-laptop' if m['built-in'] else 'device-desktop'))
+            del self.found[mark:]                               # they come and go with the cable
+        self.bind(('screens', 'refresh-rate', 'refresh-rates', 'vrr-monitors', 'desktop'), screens)
+        return Page([top, (c1, c2)]), ['light', 'brightness', 'curve'], 1
+
+    def vrr_screen(self, screen, on):
+        now = [n for n in self.v.get('vrr-monitors', []) if n != screen]
+        self.set('vrr-monitors', now + [screen] * on, 'as')
+        return False
+
+    # ---- Keyboard
+    ZONES = {'two': (tr('In the dark', 'В темноте'), tr('In dim light', 'В полумраке'), tr('In the light', 'На свету')),
+             'match': (tr('In the dark', 'В темноте'), tr('In dim light', 'В полумраке'), tr('By a lamp', 'При лампе'), tr('In bright light', 'На ярком свету'))}
+    EDGES = {'two': (('kbd-dark', tr('Dark: below', 'Темно: ниже'), (1, 2, 3, 5, 8)), ('kbd-light', tr('Light: above', 'Светло: выше'), (5, 10, 15, 20, 30, 50, 100, 200))),
+             'match': (('kbd-m-dark', tr('Dark: below', 'Темно: ниже'), (1, 2, 3, 5, 8)), ('kbd-m-lamp', tr('Lamp: above', 'Лампа: выше'), (3, 5, 8, 10)),
+                       ('kbd-m-light', tr('Bright: above', 'Ярко: выше'), (10, 15, 20, 30, 50, 100, 200)))}
+    OFF = [5, 10, 15, 20, 30, 45, 60, 120, 300, 600, 0]
+
+    def make_keyboard(self):
+        first = self.row(tr('Automatic backlight', 'Автоподсветка'), tr('Lights the keys when it is dark.', 'Включает подсветку клавиш, когда темно.'),
+                         self.switch('kbd-auto', tr('Automatic backlight', 'Автоподсветка'), ('light-sensor',), lambda: self.v.get('light-sensor')), True)
+        mode = self.row(tr('Mode', 'Режим'), tr('Two levels: dark and dim light. Match light: also has a level for lamp light.', 'Два уровня: темнота и полумрак. По свету: ещё и свой уровень при лампе.'), self.seg('kbd-mode', 's', MODE))
+        off, val = self.steps('kbd-off', self.OFF, seconds)
+        more = self.custom(CUSTOM, 1, 3600, tr('seconds', 'секунд'), lambda n: self.set('kbd-off', n, 'i'))
+        time_ = self.row(tr('Turn off after', 'Гаснет через'), tr('Without typing. Any key turns it on again.', 'Без набора текста. От любой клавиши загорается снова.'))
+        time_.append(box(H, 14, off, val, more, margin_top=8))
+        hand = Seg([(0, tr('Off', 'Выкл.')), (1, '1'), (2, '2'), (3, '3')], lambda n: self.set('kbd-level', n, 'i'))
+        name(hand, tr('Level', 'Уровень'))
+        own = self.row(tr('Level', 'Уровень'), tr('Fn+F9 does the same. Stays after sleep and a restart.', 'Fn+F9 делает то же. Сохраняется после сна и перезагрузки.'), hand)
+
+        def by_hand():
+            own.set_visible('kbd-level' in self.v and not self.v.get('kbd-auto'))
+            hand.show(self.v.get('kbd-level'))
+        self.bind(('kbd-level', 'kbd-auto'), by_hand)
+        levels = self.card(tr('Levels', 'Уровни'), tr('How bright the keys are. Fn+F9 changes the level for the light you are in right now.', 'Насколько ярко светят клавиши. Fn+F9 меняет уровень для того света, который сейчас.'))
+        edges = self.card(tr('Where one light ends', 'Где кончается один свет'), tr('In lux, measured by the light sensor.', 'В люксах, по датчику света.'))
+        top = box(V, 0, first, own, self.fold(tr('Mode, time, levels and light thresholds', 'Режим, время, уровни и границы света'), 'kbd-auto', mode, time_, cards=(levels, edges)), cls='card')
+        rows = {m: [] for m in self.ZONES}
+        for m in self.ZONES:
+            key = 'kbd-levels' if m == 'two' else 'kbd-m-levels'
+            for z, words in enumerate(self.ZONES[m]):
+                last = z == len(self.ZONES[m]) - 1
+                s = Seg([(0, tr('Off', 'Выкл.')), (1, '1'), (2, '2'), (3, '3')], lambda n, z=z, key=key: self.level(key, z, n))
+                r = self.row(words, tr('Best left off: the light is hardly visible here.', 'Лучше выключить: здесь подсветку почти не видно.') if last else '', s, z == 0)
+                name(s, words)
+                self.bind((key,), lambda s=s, z=z, key=key: s.show(self.v.get(key, [0] * 9)[z]))
+                levels.append(r)
+                rows[m].append(r)
+            for i, (key, words, values) in enumerate(self.EDGES[m]):
+                s, val2 = self.steps(key, values, lambda n: tr(f'{n} lx', f'{n} лк'), [k for k, *_ in self.EDGES[m]])
+                r = self.row(words, '', None, i == 0)
+                r.append(box(H, 14, s, val2, margin_top=2))
+                edges.append(r)
+                rows[m].append(r)
+
+        def show():
+            m, l, z = self.v.get('kbd-mode', 'two'), self.v.get('light'), self.v.get('kbd-zone')
+            on = bool(self.v.get('kbd-auto'))
+            for k, rr in rows.items():
+                for r in rr:
+                    r.set_visible(k == m)
+            words = {'dark': 0, 'dim': 1, 'light': 2, 'lamp': 2, 'bright': 3}
+            text = tr('light sensor not found', 'датчик света не найден') if not self.v.get('light-sensor') else ''
+            if on and l is not None and z:
+                n = self.v.get('kbd-levels' if m == 'two' else 'kbd-m-levels', [0] * 9)[words[z]]
+                where = {'dark': tr('dark', 'темно'), 'dim': tr('dim light', 'полумрак'), 'light': tr('light', 'светло'), 'lamp': tr('lamp', 'лампа'), 'bright': tr('bright', 'ярко')}[z]
+                text = tr(f'Now {l:.0f} lx: {where}, ', f'Сейчас {l:.0f} лк: {where}, ') + (tr(f'level {n}.', f'уровень {n}.') if n else tr('off.', 'не горит.'))
+            self.say(first.desc, tr('Lights the keys when it is dark. ', 'Включает подсветку клавиш, когда темно. ') + text)
+            for w in (mode, time_, levels, edges):
+                w.set_sensitive(on)
+        self.bind(('kbd-mode', 'kbd-auto', 'kbd-zone', 'light', 'light-sensor', 'kbd-levels', 'kbd-m-levels'), show)
+        return Page([top, levels, edges], WIDE), ['light', 'kbd-zone'], 1
+
+    def level(self, key, zone, n):
+        v = list(self.v.get(key, []))
+        v[zone] = n
+        self.set(key, v, 'ai')
+
+    def steps(self, key, values, words, chain=()):
+        """A slider over a few sensible values. chain: these go up, and one cannot pass its neighbour."""
+        vals = list(values)
+        out = lab('', 'v', width_chars=7, xalign=1)
+
+        def moved(i):
+            n = vals[i]
+            if chain:
+                at = chain.index(key)
+                lo = self.v.get(chain[at - 1], 0) if at else 0
+                hi = self.v.get(chain[at + 1], 1e9) if at < len(chain) - 1 else 1e9
+                n = min((x for x in vals if lo < x < hi), key=lambda x: abs(vals.index(x) - i), default=self.v.get(key))
+            if n != self.v.get(key):
+                self.set(key, n, 'i')
+            else:
+                show()
+        s = Slide(0, len(vals) - 1, moved, words=LOG[key][0])
+        s.live = lambda i: out.set_label(words(vals[min(len(vals) - 1, round(i))]))
+
+        def show():
+            n = self.v.get(key, vals[0])
+            if n not in vals:                                   # a value of one's own
+                vals[:] = sorted({*values, n}, key=lambda x: x if x or 0 not in values else 1e9)
+                s.s.set_range(0, len(vals) - 1)
+            s.show(vals.index(n))
+        self.bind((key, *chain), show)
+        return s, out
+
+    # ---- Power
+    def make_power(self):
+        self.bat = battery.Battery()
+        big, state, left, stream, bar = lab('', 'big'), lab('', 't', wrap=True), lab('', 'd', wrap=True), Stream(), Level()
+        self.stream = stream
+        now = box(V, 0, big, state, left, valign=CENTER, width_request=170)
+        top = box(V, 6, Split(now, stream), bar, cls='card')
+        self.found.append(('power', tr('Battery', 'Батарея'), tr('charge, watts, time left', 'заряд, ватты, время'), top))
+        icons = {'power-saver': 'leaf', 'balanced': 'scale', 'performance': 'gauge'}
+        fans = lab('', 't')
+        c1 = self.card(tr('Power profile', 'Профиль питания'), tr('Processor speed against fan noise and heat.', 'Скорость процессора против шума вентиляторов и нагрева.'), self.seg('profile', 's', PROFILE, icons, True),
+                       self.row(tr('Fans', 'Вентиляторы'), tr('The laptop controls the speed itself.', 'Скоростью управляет сам ноутбук.'), fans))
+        limit = Seg([], lambda n: self.set('charge-limit', n, 'i'), True)
+        c2 = self.card(tr('Charge limit', 'Лимит зарядки'), tr('A lower limit is better for a battery that is usually plugged in.', 'Меньше лимит - дольше живёт батарея, если ноутбук обычно на зарядке.'), limit,
+                       self.row(tr('USB charging while off', 'Зарядка по USB в выключенном'), tr('The ports charge a phone when the laptop is shut down.', 'Порты заряжают телефон, когда ноутбук выключен.'),
+                                self.switch('usb-charging', tr('USB charging while off', 'Зарядка по USB в выключенном'))))
+
+        def limits():
+            vals = sorted({*self.v.get('charge-limits', []), *([self.v['charge-limit']] if 'charge-limit' in self.v else [])})
+            limit.fill([(n, f'{n}%') for n in vals])
+            limit.show(self.v.get('charge-limit'))
+            limit.set_sensitive(bool(vals))
+        self.bind(('charge-limit', 'charge-limits'), limits)
+        card = self.row(tr('Asleep', 'Спит'), '', None, True, 'zzz')
+        title = card.desc.get_prev_sibling()
+        use = self.row(tr('Can wake the card', 'Могут разбудить карту'), '')
+        idle = self.row(tr('Only opened it, do not wake it', 'Только открыли, не будят'), '')
+        c3 = self.card(tr('NVIDIA graphics card', 'Видеокарта NVIDIA'), tr('Asleep it uses no power. Looking at this page does not wake it.', 'Во сне она не тратит энергию. Просмотр этой страницы её не будит.'), card, use, idle)
+
+        def rtx():
+            r = self.v.get('rtx')
+            c3.set_visible(bool(r) or not self.v)
+            if not r:
+                return
+            title.set_label({'active': tr('Awake', 'Работает'), 'suspended': tr('Asleep', 'Спит'), 'resuming': tr('Waking up', 'Просыпается'),
+                             'suspending': tr('Falling asleep', 'Засыпает')}.get(r['state'], tr('Unknown', 'Неизвестно')))
+            self.say(card.desc, tr(f'Worked {r["active"]:.0f} of {r["total"]:.0f} minutes since the laptop was turned on.', f'С включения ноутбука работала {r["active"]:.0f} из {r["total"]:.0f} мин.'))
+            self.say(use.desc, ', '.join(r['use']) or tr('Nothing', 'Никто'))
+            self.say(idle.desc, ', '.join(r['open']))
+            idle.set_visible(bool(r['open']))
+        self.bind(('rtx',), rtx)
+
+        def tick():
+            lim = self.v.get('charge-limit', 100)
+            b = self.bat.look(lim)
+            top.set_visible(bool(b))
+            if b:
+                big.set_label(f'{b["percent"]}%')
+                w = b['way'] if b['known'] else 0
+                state.set_label(tr('On battery', 'От батареи') if not b['plugged'] else tr('Measuring…', 'Измеряю…') if not b['known'] else tr('Charging', 'Заряжается') if w > 0 else
+                                tr('Plugged in, the battery helps', 'От сети, батарея помогает') if w < 0 else tr('Plugged in, not charging', 'От сети, не заряжается'))
+                self.say(left, '' if b['left'] is None else tr(f'about {span(b["left"])} left', f'хватит примерно на {span(b["left"])}') if not b['plugged'] else
+                         tr(f'{span(b["left"])} until {f"{lim}%" if lim < 100 else "full"}', f'{span(b["left"])} до {f"{lim}%" if lim < 100 else "полного"}'))
+                stream.show(b)
+                bar.show(b['percent'], lim)
+            rpm = self.bat.rpm()
+            fans.set_label(tr('standing still', 'стоят') if rpm and not any(rpm) else tr(' and ', ' и ').join(map(str, rpm)) + tr(' rpm', ' об/мин') if rpm else '—')
+        self.ticks['power'] = tick
+        self.leave['power'] = self.bat.rest
+        self.bind(('charge-limit',), lambda: self.page == 'power' and tick())
+        return Page([top, (c1, c2), c3]), ['rtx'], 5
+
+    # ---- Sleep & Lid
+    def make_sleep(self):
+        can = self.row(tr('Can go to sleep', 'Может уснуть'), '', None, True, 'moon')
+        title = can.desc.get_prev_sibling()
+        title.add_css_class('mid')
+        steps, who = lab('', 'd', wrap=True), box(V, 0)
+        times = btn(tr('Change times…', 'Изменить время…'), lambda: subprocess.Popen(['noctalia', 'msg', 'settings-open', 'power'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        r = self.row(tr('When you are away', 'Когда тебя нет'), '', times)
+        self.steps_desc = r.desc
+        top = box(V, 0, can, who, r, cls='card')
+
+        def show():
+            s = self.v.get('sleep')
+            top.set_visible(bool(s) or not self.v)
+            if not s:
+                return
+            names = {'lock': tr('locks after', 'блокируется через'), 'screen-off': tr('screen goes dark after', 'экран гаснет через'), 'lock-and-suspend': tr('sleeps after', 'засыпает через')}
+            off = s['known'] and not any(n == 'lock-and-suspend' for n, _ in s['steps'])
+            title.set_label(tr('Will not go to sleep by itself', 'Сам не уснёт') if off or s['blockers'] else tr('Can go to sleep', 'Может уснуть'))
+            self.say(can.desc, (tr('Sleep is turned off in the settings of Noctalia. ', 'Сон выключен в настройках Noctalia. ') if off else '') + (
+                tr('These keep it awake now:', 'Сейчас мешают уснуть:') if s['blockers'] else '' if off else tr('Nothing keeps it awake.', 'Никто не мешает.')))
+            clear(who)
+            for n, why in s['blockers']:
+                who.append(box(H, 10, ic('alert-circle', 's', 'warn', valign=START, margin_top=2), box(V, 1, lab(n, 't', wrap=True), lab(why, 'd', wrap=True) if why else None), margin_start=34, margin_top=6, margin_bottom=6))
+            if s['ignored']:
+                who.append(lab(tr('Claude asks to stay awake too, that is ignored.', 'Claude тоже просит не спать, это не в счёт.'), 'd', wrap=True, margin_start=34, margin_top=4, margin_bottom=10))
+            self.say(r.desc, (', '.join(f'{names[n]} {seconds(t)}' for n, t in s['steps']).capitalize() or tr('Nothing happens.', 'Ничего не происходит.')) if s['known'] else tr('Noctalia does not answer.', 'Noctalia не отвечает.'))
+        self.bind(('sleep',), show)
+
+        times_ = Seg([(30, tr('30 min', '30 мин')), (60, tr('1 h', '1 ч')), (120, tr('2 h', '2 ч')), (240, tr('4 h', '4 ч')), (0, tr('Always', 'Всегда'))], lambda m: self.set('awake', m, 'i'), True)
+        more = self.custom(CUSTOM, 1, 1440, tr('minutes', 'минут'), lambda n: self.set('awake', n, 'i'))
+        stop = btn(tr('Turn off', 'Выключить'), lambda: self.set('awake', -1, 'i'), 'q main')
+        c1 = self.card(tr('Stay awake', 'Не спать'), ' ', times_,
+                       self.fold(tr('Screen and lid while it stays awake', 'Экран и крышка, пока не спит'), 'awake',
+                                 self.row(tr('Screen may turn off', 'Экран может гаснуть'), tr('Only sleep is held back.', 'Запрещён только сон.'), self.switch('awake-screen-off', tr('Screen may turn off', 'Экран может гаснуть'))),
+                                 self.row(tr('Also with the lid closed', 'И с закрытой крышкой'), tr('Do not put it in a bag like that.', 'Не убирай так ноутбук в сумку.'), self.switch('awake-lid', tr('Also with the lid closed', 'И с закрытой крышкой'))),
+                                 on=lambda: self.v.get('awake', -1) >= 0), ctl=box(H, 8, stop, more))
+
+        def awake():
+            m, until = self.v.get('awake', -1), self.v.get('awake-until', 0)
+            times_.show(m)
+            stop.set_visible(m >= 0)
+            self.say(c1.desc, tr('Off. The laptop sleeps as usual.', 'Выключено. Ноутбук засыпает как обычно.') if m < 0 else tr('On until you turn it off. Ends by itself at 15% battery.', 'Включено, пока не выключишь. При заряде 15% выключится само.') if not m else
+                     tr('On until ', 'Включено до ') + time.strftime('%H:%M', time.localtime(until)) + tr(f', {span(max(0, until - time.time()))} left.', f', осталось {span(max(0, until - time.time()))}.'))
+        self.bind(('awake', 'awake-until', 'sleep'), awake)
+        c2 = self.card(tr('Power button', 'Кнопка питания'), tr('What a short press does.', 'Что делает короткое нажатие.'), self.seg('power-key', 's', KEY, grow=True),
+                       self.row(tr('Hold for 5 seconds', 'Удержание 5 секунд'), tr('Always shuts the laptop down.', 'Всегда выключает ноутбук.')),
+                       self.row(tr('Turn on when the lid opens', 'Включать при открытии крышки'), tr('From shut down. Kept by the laptop itself.', 'Из выключенного состояния. Хранит сам ноутбук.'), self.switch('lid-power-on', tr('Turn on when the lid opens', 'Включать при открытии крышки'))))
+        return Page([top, (c1, c2)]), ['sleep'], 5
+
+    # ---- Touchpad & Mouse
+    def make_mouse(self):
+        gestures = [(tr('3 fingers sideways', '3 пальца вбок'), tr('next workspace', 'соседний стол')), (tr('3 fingers up', '3 пальца вверх'), tr('overview of workspaces', 'обзор столов')),
+                    (tr('3 fingers down', '3 пальца вниз'), tr('close the overview', 'закрыть обзор')), (tr('4 fingers up', '4 пальца вверх'), tr('window to full screen', 'окно на весь экран')),
+                    (tr('4 fingers down', '4 пальца вниз'), tr('back to a window, or hide it', 'вернуть окно или спрятать его'))]
+        pad = box(V, 0, self.row(tr('Touchpad', 'Тачпад'), tr('Fn+F5 does the same. After a restart it is always on.', 'Fn+F5 делает то же. После перезагрузки всегда включён.'), self.switch('touchpad', tr('Touchpad', 'Тачпад')), True), cls='card')
+        ges = None
+        if os.path.exists(os.path.join(GLib.get_user_config_dir(), 'hypr/galaxybook6/gestures.lua')):
+            ges = self.card(tr('Gestures', 'Жесты'), tr('Work everywhere except in full-screen games.', 'Работают везде, кроме игр на весь экран.'), *[self.row(a, '', lab(b, 'd'), i == 0) for i, (a, b) in enumerate(gestures)])
+        speed = self.row(tr('Speed', 'Скорость'), '', self.seg('autoscroll-speed', 's', SPEED))
+        start = self.row(tr('Starts when you', 'Включается'), tr('With a click, the wheel no longer opens links in new tabs.', 'При включении нажатием колесо больше не открывает ссылки в новых вкладках.'), self.seg('autoscroll-mode', 's', WHEEL))
+        arrow = self.row(tr('Arrow cursor', 'Курсор-стрелка'), tr('Shows the direction while scrolling.', 'Показывает направление прокрутки.'), self.switch('autoscroll-cursor', tr('Arrow cursor', 'Курсор-стрелка')))
+        scroll = box(V, 0, self.row(tr('Autoscroll', 'Автоскролл'), tr('Press the wheel and move the mouse to scroll, like in Windows.', 'Нажми колёсико и веди мышь, чтобы прокручивать, как в Windows.'), self.switch('autoscroll', tr('Autoscroll', 'Автоскролл')), True),
+                     self.fold(tr('Speed, how it starts, cursor', 'Скорость, включение, курсор'), 'autoscroll', speed, start, arrow), cls='card')
+
+        def show():
+            scroll.set_visible('autoscroll' in self.v or not self.v)
+            pad.set_visible('touchpad' in self.v or not self.v)
+            arrow.set_visible('autoscroll-cursor' in self.v)
+            for r in (speed, start, arrow):
+                r.set_sensitive(bool(self.v.get('autoscroll')))
+            custom = self.v.get('autoscroll-speed') == 'custom'
+            self.say(speed.desc, tr('Your own values from the settings file.', 'Свои значения из файла настроек.') if custom else '')
+        self.bind(('autoscroll', 'touchpad', 'autoscroll-speed', 'autoscroll-cursor'), show)
+        return Page([pad, ges, scroll], WIDE), ['touchpad', 'autoscroll', 'autoscroll-speed', 'autoscroll-mode'], 4
+
+    # ---- Camera & Mic
+    def make_camera(self):
+        def device(key, title, icon, off, desc, fn):
+            i, l = ic(icon, 'l'), lab('', 'mid')
+            c = box(V, 0, box(H, 14, i, box(V, 0, l, hexpand=True, valign=CENTER), self.switch(key, title)), lab(desc, 'd', wrap=True, margin_top=12), lab(fn, 'd', wrap=True, margin_top=6), cls='card')
+            self.found.append(('camera', title, desc, c))
+
+            def show():
+                on = self.v.get(key)
+                i.set_label(ICONS.get(icon if on is not False else off, ''))
+                l.set_label(title + ': ' + (tr('not found', 'нет') if on is None else tr('on', 'вкл.') if on else tr('off', 'выкл.')))
+                (i.add_css_class if on else i.remove_css_class)('good')
+            self.bind((key,), show)
+            return c
+        cam = device('camera', tr('Camera', 'Камера'), 'camera', 'camera-off', tr('Off means no program can open the built-in camera. USB cameras are left alone.', 'Выключенную встроенную камеру не откроет ни одна программа. Камеры по USB не трогает.'),
+                     tr('Fn+F11 does the same. The choice stays after a restart.', 'Fn+F11 делает то же. Выбор сохраняется после перезагрузки.'))
+        mic = device('mic', tr('Microphone', 'Микрофон'), 'microphone', 'microphone-off', tr('Mutes the built-in microphone and the one in use now, for all programs.', 'Выключает встроенный микрофон и тот, что сейчас используется, для всех программ.'),
+                     tr('Fn+F10 does the same, its light shows the state.', 'Fn+F10 делает то же, лампочка показывает состояние.'))
+        virt = self.row(tr('Virtual camera', 'Виртуальная камера'), tr('"Galaxy Book Camera" for programs that cannot use the built-in one directly.', '«Galaxy Book Camera» для программ, которые не умеют брать встроенную напрямую.'),
+                        self.switch('virtual-camera', tr('Virtual camera', 'Виртуальная камера')), True)
+        back = btn(tr('Go back', 'Вернуть'), lambda: self.set('camera-mode', 'soft', 's'))
+        proc = self.row(tr('Picture processing', 'Обработка картинки'), '', back)
+        v = box(V, 0, virt, self.fold(tr('Picture processing', 'Обработка картинки'), 'virtual-camera', proc), cls='card')
+
+        def show():
+            v.set_visible('virtual-camera' in self.v or not self.v)
+            hal = self.v.get('camera-mode', 'soft') != 'soft'
+            back.set_visible(hal)
+            self.say(proc.desc, tr('Not the software processing. Going back is recommended.', 'Не программная обработка. Лучше вернуть программную.') if hal else tr('Software, 720p.', 'Программная, 720p.'))
+        self.bind(('virtual-camera', 'camera-mode'), show)
+        return Page([(cam, mic), v]), ['mic', 'camera', 'virtual-camera'], 4
+
+    # ---- System
+    CHECK = {'brightness': ('sun', tr('Screen brightness', 'Яркость экрана')), 'light': ('bulb', tr('Light sensor', 'Датчик света')), 'keyboard': ('keyboard', tr('Keyboard light', 'Подсветка клавиатуры')),
+             'touchpad': ('device-ipad-horizontal', tr('Touchpad', 'Тачпад')), 'camera': ('camera', tr('Camera', 'Камера')), 'sound': ('volume', tr('Sound', 'Звук')), 'mic': ('microphone', tr('Microphone', 'Микрофон')),
+             'network': ('wifi', tr('Network', 'Сеть')), 'rtx': ('cpu', tr('NVIDIA card', 'Карта NVIDIA')), 'finger': ('fingerprint', tr('Fingerprint reader', 'Датчик отпечатка')), 'services': ('server', tr('Services', 'Службы'))}
+
+    def versions(self):
+        rd = battery.read
+        have = {}
+        try:
+            for d in os.listdir('/var/lib/pacman/local'):
+                n, v, r = d.rsplit('-', 2) if d.count('-') > 1 else (d, '', '')
+                have[n] = f'{v.split(":")[-1]}-{r}'
+        except OSError:
+            pass
+        os_ = next((l.split('=', 1)[1].strip('"') for l in rd('/etc/os-release').splitlines() if l.startswith('PRETTY_NAME=')), '')
+        pk = lambda *names: next((have[n] for n in names if n in have), None)
+        return [(t, v) for t, v in ((tr('System', 'Система'), os_), (tr('Kernel', 'Ядро'), os.uname().release), ('BIOS', rd('/sys/class/dmi/id/bios_version')),
+                ('Hyprland', pk('hyprland')), ('Plasma', pk('plasma-desktop') if self.v.get('desktop') == 'kde' else None), ('Noctalia', pk('noctalia-galaxybook6', 'noctalia')),
+                (tr('NVIDIA driver', 'Драйвер NVIDIA'), rd('/sys/module/nvidia/version')), (tr('Galaxy Book menu', 'Меню Galaxy Book'), pk('galaxybook6-tray')), (tr('This window', 'Это окно'), pk('galaxybook6-settings'))) if v]
+
+    def make_system(self):
+        model = battery.read('/sys/class/dmi/id/product_family') or battery.read('/sys/class/dmi/id/product_name') or 'Galaxy Book'
+        grid = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=4, min_children_per_line=1, row_spacing=10, column_spacing=22, homogeneous=True, margin_top=12)
+        for t, n in self.versions():
+            grid.insert(box(V, 1, lab(t, 'd'), lab(n, 't', selectable=True, ellipsize=Pango.EllipsizeMode.END, tooltip_text=n, can_focus=False)), -1)
+        for k in range(20):
+            if c := grid.get_child_at_index(k):
+                c.set_can_focus(False)
+        top = box(V, 0, box(H, 14, ic('device-laptop', 'l'), lab(model, 'mid', wrap=True, valign=CENTER)), grid, cls='card')
+        self.found.append(('system', tr('Versions', 'Версии'), tr('kernel, BIOS, Hyprland, Noctalia', 'ядро, BIOS, Hyprland, Noctalia'), top))
+
+        rows, go = box(V, 0), btn(tr('Check now', 'Проверить сейчас'), lambda: (go.set_sensitive(False), self.set('check', True, 'b', lambda e: (go.set_sensitive(True), self.get(['check'])))))
+        c1 = self.card(tr('After sleep', 'После сна'), ' ', rows, box(V, 0, vexpand=True), box(H, 0, go, margin_top=12))
+
+        def check():
+            c = self.v.get('check')
+            clear(rows)
+            if not c:
+                return self.say(c1.desc, tr('Runs by itself after every sleep and only looks. No sleep yet.', 'Идёт сама после каждого сна и только смотрит. Сна ещё не было.'))
+            when = time.strftime('%d.%m %H:%M', time.localtime(c['at']))
+            bad = sum(st == 'bad' for _, st, _ in c['rows'])
+            text = (tr('All is well', 'Всё в порядке') if not bad else tr(f'Problems: {bad}', f'Неполадок: {bad}')) + f', {when}. '
+            if 'sleep' in c:
+                a, b, p, q = c['sleep']
+                text += tr(f'Slept {span(b - a)}', f'Сон {span(b - a)}') + (tr(f', battery {p}% → {q}%.', f', заряд {p}% → {q}%.') if p >= 0 <= q else '.')
+            self.say(c1.desc, text)
+            for i, (k, st, words) in enumerate(c['rows']):
+                icon, t = self.CHECK.get(k, ('info-circle', k))
+                mark = ic({'ok': 'check', 'note': 'info-circle', 'bad': 'alert-triangle'}[st], 's', {'ok': 'good', 'note': 'warn', 'bad': 'bad'}[st], valign=CENTER)
+                rows.append(box(H, 12, ic(icon, 's', valign=CENTER), lab(t, 't', valign=CENTER), lab(words, 'd', wrap=True, hexpand=True, xalign=1, valign=CENTER, justify=Gtk.Justification.RIGHT), mark, margin_top=5, margin_bottom=5))
+        self.bind(('check',), check)
+
+        lines = box(V, 0)
+        sc = Gtk.ScrolledWindow(child=lines, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER, min_content_height=260)
+        c2 = self.card(tr('Changes', 'Журнал изменений'), tr('What was changed in these settings, and where.', 'Что меняли в этих настройках и где.'), sc)
+
+        def log():
+            clear(lines)
+            for at, key, was, now, who in self.v.get('log', [])[:60]:
+                t = time.localtime(at)
+                day = time.strftime('%H:%M' if t[:3] == time.localtime()[:3] else '%d.%m %H:%M', t)
+                text = f'{said(key, json.loads(was))} → {said(key, json.loads(now))}'
+                lines.append(box(V, 1, box(H, 10, lab(LOG.get(key, (key,))[0], 't', hexpand=True, ellipsize=Pango.EllipsizeMode.END), lab(day, 'd')), lab(f'{text}, {WHO.get(who, tr("another program", "другая программа"))}', 'd', wrap=True), margin_top=6, margin_bottom=6, margin_end=10))
+            if not self.v.get('log'):
+                lines.append(lab(tr('Nothing yet.', 'Пока ничего.'), 'd'))
+        self.bind(('log',), log)
+
+        return Page([top, (c1, c2)]), ['check', 'log'], 5
+
+    # ---- App settings
+    def pref(self, k, v):
+        """A choice about this window: shown at once, then written."""
+        P[k] = v
+        self.look.apply()
+        for f in self.prefs:
+            f()
+        if self.pref_timer:
+            GLib.source_remove(self.pref_timer)
+
+        def write():
+            self.pref_timer = 0
+            if err := save_prefs():
+                self.toast(PREFS + ': ' + err, bad=True)
+        self.pref_timer = GLib.timeout_add(300, write)
+
+    def dress(self):
+        """Hyprland makes every window a little transparent, and its blur with it: sharp words from behind come through. Not here."""
+        for prop, v in (('opacity', '1.0'), ('opacity_override', '1'), ('opacity_inactive', '1.0'), ('opacity_inactive_override', '1')):
+            self.hypr(f'hl.dsp.window.set_prop({{ window = "class:^({ID})$", prop = "{prop}", value = "{v}" }})')
+
+    def make_app(self):
+        def seg(k, words):
+            s = Seg([(v, t) for v, t in words.items()], lambda v: self.pref(k, v))
+            self.prefs.append(lambda: s.show(P[k]))
+            return s
+
+        def switch(k, words):
+            s = name(Gtk.Switch(valign=CENTER, halign=END), words)
+            s.connect('notify::active', lambda s, _: s.get_active() != P[k] and self.pref(k, s.get_active()))
+            self.prefs.append(lambda: s.set_active(P[k]))
+            return s
+        see, val = Slide(LEAST, 100, lambda n: self.pref('opacity', n), words=tr('Background', 'Фон')), lab('', 'v', width_chars=5, xalign=1)
+
+        def live(x):
+            val.set_label(f'{x:.0f}%')
+            if P['opacity'] != round(x):
+                P['opacity'] = round(x)
+                self.look.apply()
+        see.live = live
+        self.prefs.append(lambda: see.show(P['opacity']))
+        back = self.row(tr('Background', 'Фон'), tr('100% lets nothing through. It does not go below 85%, so that the text stays readable.', '100% ничего не пропускает. Меньше 85% не ставится, чтобы текст читался.'), None, True)
+        back.append(box(H, 14, see, val, margin_top=8))
+        dots = box(H, 6, valign=CENTER)
+        own = Gtk.Entry(max_length=7, width_chars=8, max_width_chars=8, valign=CENTER, placeholder_text='#rrggbb')
+        name(own, tr('Accent colour', 'Цвет акцента'))
+        shown = {}
+
+        def dot(v, words):
+            b = Gtk.Button(valign=CENTER, tooltip_text=words)
+            b.add_css_class('dot')
+            d = Gtk.DrawingArea(content_width=20, content_height=20)
+
+            def draw(_, c, w, h):
+                c.set_source_rgba(*rgb(SYSTEM['accent'] if v == 'system' else v))
+                c.arc(w / 2, h / 2, w / 2, 0, 2 * math.pi)
+                c.fill()
+            d.set_draw_func(draw)
+            b.set_child(d)
+            b.connect('clicked', lambda *_: self.pref('accent', v))
+            shown[v] = name(b, words)
+            dots.append(b)
+        for v, words in (('#ffb089', tr('Peach', 'Персиковый')), ('#ffc78f', tr('Sand', 'Песочный')), ('#8fd694', tr('Green', 'Зелёный')), ('#6fd3d0', tr('Teal', 'Бирюзовый')),
+                         ('#8ab4ff', tr('Blue', 'Синий')), ('#c3a6ff', tr('Violet', 'Фиолетовый')), ('#ff9ac1', tr('Pink', 'Розовый'))):
+            dot(v, words)
+
+        def typed(*_):
+            t = '#' + own.get_text().strip().lstrip('#').lower()
+            if re.fullmatch('#[0-9a-f]{6}', t):
+                self.pref('accent', t)
+            else:
+                self.toast(tr('A colour looks like #8ab4ff', 'Цвет пишется так: #8ab4ff'), bad=True)
+        own.connect('activate', typed)
+        same = Seg([('system', tr('As in the system', 'Как в системе'))], lambda v: self.pref('accent', v))
+
+        def accent():
+            same.show(P['accent'])
+            for v, b in shown.items():
+                (b.add_css_class if v == P['accent'] else b.remove_css_class)('on')
+            own.set_text('' if P['accent'] == 'system' or P['accent'] in shown else P['accent'])
+        self.prefs.append(accent)
+        color = self.row(tr('Accent colour', 'Цвет акцента'), tr('A colour that would be hard to read is made lighter or darker by itself.', 'Плохо читаемый цвет сам станет светлее или темнее.'), same)
+        color.append(box(H, 14, dots, own, margin_top=8))
+        undo_look = btn(tr('Reset the look', 'Сбросить вид приложения'), self.reset_look)
+        c1 = self.card(tr('Look', 'Вид'), tr('Only this window. The laptop is not touched.', 'Только это окно. Ноутбук не трогает.'), back,
+                       self.row(tr('Blur what is behind', 'Размытие фона'), tr('Seen when the background is below 100%.', 'Видно, когда фон меньше 100%.'), switch('blur', tr('Blur what is behind', 'Размытие фона'))) if HYPR else None,
+                       self.row(tr('Theme', 'Тема'), '', seg('theme', {'system': tr('As in the system', 'Как в системе'), 'dark': tr('Dark', 'Тёмная'), 'light': tr('Light', 'Светлая')})), color,
+                       self.row(tr('Text size', 'Размер текста'), '', seg('text', {n: f'{n}%' for n in (90, 100, 115, 130)})),
+                       self.row(tr('Density', 'Плотность'), tr('Compact fits more on the screen.', 'В компактной на экран входит больше.'), seg('density', {'normal': tr('Normal', 'Обычная'), 'compact': tr('Compact', 'Компактная')})),
+                       self.row(tr('Animations', 'Анимации'), '' if self.look.motion else tr('Turned off for the whole system.', 'Выключены во всей системе.'), switch('motion', tr('Animations', 'Анимации'))), ctl=undo_look)
+        begin = Gtk.MenuButton(valign=CENTER, halign=START)
+        begin.add_css_class('q')
+        pop, choice, names = Gtk.Popover(), box(V, 2), {'last': tr('The last one', 'Последний'), **self.names}
+        picks = {}
+        for v, t in names.items():
+            picks[v] = Gtk.Button(child=lab(t))
+            picks[v].add_css_class('pick')
+            picks[v].connect('clicked', lambda _, v=v: (pop.popdown(), self.pref('start', v)))
+            choice.append(picks[v])
+        pop.set_child(choice)
+        begin.set_popover(pop)
+
+        def start():
+            v = P['start'] if P['start'] in names else 'last'
+            begin.set_label(names[v])
+            for k, b in picks.items():
+                (b.add_css_class if k == v else b.remove_css_class)('on')
+        self.prefs.append(start)
+        c2 = self.card(tr('When it opens', 'При запуске'), '', self.row(tr('Side panel', 'Левая панель'), '', seg('side', {'last': tr('As it was', 'Как была'), 'open': tr('Open', 'Раскрыта'), 'closed': tr('Icons', 'Значки')}), True),
+                       self.row(tr('Section', 'Раздел'), '', begin))
+        click = {'tray-left': {'menu': tr('Menu', 'Меню'), 'window': tr('This window', 'Это окно')}, 'tray-right': {'sections': tr('Sections', 'Разделы'), 'menu': tr('Menu', 'Меню')}}
+        c3 = self.card(tr('Icon in the tray', 'Значок в трее'), '', self.row(tr('Left click', 'Левый щелчок'), '', self.seg('tray-left', 's', click['tray-left']), True),
+                       self.row(tr('Right click', 'Правый щелчок'), '', self.seg('tray-right', 's', click['tray-right'])))
+        self.bind(('tray-left',), lambda: c3.set_visible('tray-left' in self.v or not self.v))
+
+        self.ask, self.undo_b = box(V, 10, margin_top=14, visible=False), btn(tr('Undo the last reset', 'Отменить последний сброс'), lambda: self.undo(), 'q', 'arrow-back-up')
+        self.undo_b.set_visible(bool(self.undo_do))
+        flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=6, column_spacing=8, row_spacing=8, halign=START)
+        for i, (k, icon, t) in enumerate(LAPTOP):
+            flow.insert(btn(t, lambda k=k, t=t: self.ask_reset([k], t), 'q', icon), -1)
+            flow.get_child_at_index(i).set_can_focus(False)
+        c4 = self.card(tr('Back to standard', 'Вернуть стандартные'), tr('First you see what would change. The camera and microphone switches, USB charging and turning on with the lid are left as they are.',
+                                                                        'Сначала покажет, что изменится. Выключатели камеры и микрофона, зарядка по USB и включение от крышки остаются как есть.'),
+                       flow, box(H, 10, btn(tr('Reset everything…', 'Сбросить всё…'), lambda: self.ask_reset([k for k, *_ in LAPTOP], tr('Everything', 'Всё'), True), 'q', 'refresh'), self.undo_b, margin_top=12), self.ask)
+        self.leave['app'] = lambda: self.ask.set_visible(False)
+        for f in self.prefs:
+            f()
+        return Page([c1, (c2, c3), c4]), ['tray-left', 'tray-right'], 30
+
+    # ---- going back
+    def reset_look(self):
+        was, tray = dict(P), {k: self.v[k] for k in ('tray-left', 'tray-right') if k in self.v}
+
+        def put(look, icon):
+            P.update(look)
+            self.pref('opacity', P['opacity'])
+            new = {k: VT('s', v) for k, v in icon.items() if self.v.get(k) != v}
+            if new:
+                self.many(new, lambda err: err and self.toast(err, bad=True))
+        put(STANDARD, {k: v for k, v in (('tray-left', 'menu'), ('tray-right', 'sections')) if k in tray})
+        self.can_undo(lambda: put(was, tray), tr('The look is standard again', 'Вид снова стандартный'))
+
+    def many(self, values, then):
+        self.call('Set', VT('(sv)', ('many', VT('a{sv}', values))), lambda r, err: (then(err), self.get()))
+
+    def can_undo(self, do, text):
+        self.undo_do = do
+        self.undo_b.set_visible(True)
+        self.toast(text, undo=True)
+
+    def undo(self):
+        do, self.undo_do = self.undo_do, None
+        self.undo_b.set_visible(False)
+        if do:
+            do()
+            self.toast(tr('Put back as it was', 'Вернул как было'))
+
+    def ask_reset(self, pages, title, look=False):
+        ask = self.ask
+
+        def show(r, err):
+            clear(ask)
+            if err:
+                return self.toast(err, bad=True)
+            got = r[0].get('defaults', {})
+            todo = {k: v for p in pages for k, v in got.get(p, {}).items()}
+            limit = todo.pop('charge-limit', None)
+            style = look and (P != STANDARD or self.v.get('tray-left', 'menu') != 'menu' or self.v.get('tray-right', 'sections') != 'sections')
+            some = todo or limit is not None or style
+            ask.append(lab(title + ': ' + (tr('this will change', 'изменится') if some else tr('everything is standard already', 'всё уже стандартное')), 't', wrap=True))
+            for k, v in todo.items():
+                ask.append(lab(f'{LOG[k][0]}: {said(k, self.v.get(k))} → {said(k, v)}', 'd', wrap=True))
+            if style:
+                ask.append(lab(tr('The look of this window and the clicks on the icon: standard', 'Вид этого окна и щелчки по значку: стандартные'), 'd', wrap=True))
+            tick = None
+            if limit is not None:
+                tick = Gtk.Switch(valign=CENTER, halign=END, active=False)
+                name(tick, LOG['charge-limit'][0])
+                ask.append(Fit(box(V, 2, lab(f'{LOG["charge-limit"][0]}: {self.v.get("charge-limit")}% → {limit}%', 't', wrap=True),
+                                   lab(tr('Stays as it is unless you turn this on.', 'Останется как есть, если не включить.'), 'd', wrap=True)), tick))
+            hide = lambda: ask.set_visible(False)
+
+            def do():
+                hide()
+                new = dict(todo)
+                if tick and tick.get_active():
+                    new['charge-limit'] = limit
+                old = {k: self.kind(k, self.v[k]) for k in new if k in self.v}
+                if new.get('kbd-auto') and 'kbd-level' in self.v:
+                    old['kbd-level'] = VT('i', self.v['kbd-level'])
+                if 'awake' in old and self.v.get('awake-until'):     # what was left of the time, not all of it again
+                    old['awake'] = VT('i', max(1, round((self.v['awake-until'] - time.time()) / 60)))
+                was, icon = dict(P), {k: self.v[k] for k in ('tray-left', 'tray-right') if k in self.v}
+                put = {k: self.kind(k, v) for k, v in new.items()}
+                if style:
+                    P.update(STANDARD)
+                    self.pref('opacity', P['opacity'])
+                    for k, v in (('tray-left', 'menu'), ('tray-right', 'sections')):
+                        if k in icon:
+                            put[k], old[k] = VT('s', v), VT('s', icon[k])
+
+                def undo():
+                    if style:
+                        P.update(was)
+                        self.pref('opacity', P['opacity'])
+                    if old:
+                        self.many(old, lambda err: err and self.toast(err, bad=True))
+
+                def done(err):
+                    self.can_undo(undo, title + tr(': standard settings are back', ': стандартные настройки возвращены'))
+                    if err:
+                        self.toast(err, bad=True, undo=True)
+                self.many(put, done) if put else done(None)
+            if some:
+                ask.append(box(H, 10, btn(tr('Reset', 'Сбросить'), do, 'q main'), btn(tr('Cancel', 'Отмена'), hide), margin_top=4))
+            ask.set_visible(True)
+            GLib.timeout_add(60, lambda: self.reveal(ask) and False)
+        self.call('Get', VT('(as)', (['defaults'],)), show, 20000)
+
+    def kind(self, k, v):
+        """A value with the type that the menu expects."""
+        return VT('b' if isinstance(v, bool) else 'i' if isinstance(v, int) else 's' if isinstance(v, str) else 'as' if k == 'vrr-monitors' else 'ai', v)
+
+    # ---- search
+    def search(self, text):
+        text = text.strip().lower()
+        self.hits.set_visible(bool(text))
+        self.stack.set_visible(not text)
+        self.title.set_label(tr('Search', 'Поиск') if text else self.names[self.page])
+        clear(self.hits_box)
+        self.first_hit = None
+        if not text:
+            return
+        for p, *_ in PAGES:                                     # the pages are built when they are first needed
+            self.build(p)
+        words, seen = text.split(), []
+        for p, title, desc, w in self.found:
+            where = f'{self.names[p]} {title} {desc}'.lower()
+            if all(x in where for x in words) and (p, title) not in seen:
+                seen.append((p, title))
+        order = sorted(seen, key=lambda x: not all(w in x[1].lower() for w in words))
+        for p, title in order[:14]:
+            w = next(x for x in self.found if x[:2] == (p, title))
+            act = lambda p=p, w=w: self.jump(p, w[3])
+            k = btn('', act, 'nav hit', 'search')
+            k.set_child(box(H, 14, ic(next(i for n, i, _ in PAGES if n == p), 's', margin_start=14), box(V, 1, lab(title, 't', ellipsize=Pango.EllipsizeMode.END), lab(self.names[p] + (': ' + w[2] if w[2].strip() else ''), 'd', ellipsize=Pango.EllipsizeMode.END), hexpand=True, valign=CENTER, margin_top=8, margin_bottom=8, margin_end=14)))
+            k.set_halign(FILL)
+            self.hits_box.append(k)
+            self.first_hit = self.first_hit or act
+        if not order:
+            self.hits_box.append(lab(tr('Nothing found.', 'Ничего не найдено.'), 'd', margin_top=10))
+
+    def jump(self, page, w):
+        self.entry.set_text('')
+        self.go(page)
+        w.add_css_class('flash')
+        x = w
+        while x:                                                # inside something folded: open it
+            f = x if isinstance(x, Fold) else getattr(x, 'fold', None)
+            if f and not f.r.get_reveal_child():
+                f.open()
+            x = x.get_parent()
+        GLib.timeout_add(260, lambda: self.reveal(w) and False)
+        GLib.timeout_add(1500, lambda: w.remove_css_class('flash'))
+
+    def reveal(self, w):
+        sc = self.scrolls[self.page]
+        ok, p = w.compute_point(sc.get_child(), Graphene.Point())
+        a = sc.get_vadjustment()
+        if ok and not a.get_value() + 20 < p.y < a.get_value() + a.get_page_size() - w.get_height() - 20:
+            a.set_value(p.y - 40)
+
+    # ---- pages
+    def build(self, k):
+        if k in self.pages:
+            return
+        self.making = k
+        page, keys, sec = getattr(self, 'make_' + k)()
+        page.set_margin_start(26)
+        page.set_margin_end(26)
+        page.set_margin_top(8)
+        page.set_margin_bottom(26)
+        sc = Gtk.ScrolledWindow(child=page, vexpand=True, hexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.scrolls[k], self.pages[k] = sc, (keys, sec)
+        self.stack.add_named(sc, k)
+
+    def go(self, k):
+        if k not in self.names:
+            k = 'display'
+        if self.page and self.page != k:
+            self.leave.get(self.page, lambda: None)()
+        self.build(k)
+        self.page = self.st['page'] = k
+        self.stack.set_visible_child_name(k)
+        if not self.entry.get_text():
+            self.title.set_label(self.names[k])
+        for n, b in self.nav.items():
+            (b.add_css_class if n == k else b.remove_css_class)('on')
+        if self.root.narrow and self.root.over:
+            self.root.toggle(False)
+            self.win.set_focus(None)
+        self.count = 0
+        if self.v:
+            self.get(self.pages[k][0], start=False)
+        self.second(True)
+
+    # ---- only while the window is really on the screen
+    def live(self):
+        return bool(self.win and self.win.get_mapped() and not self.win.is_suspended())
+
+    def awake(self, *_):
+        on = self.live()
+        if on and not self.clock:
+            self.clock = GLib.timeout_add(1000, self.second)
+            self.frames = GLib.timeout_add(40, self.frame)
+            if self.v:
+                self.get(self.pages[self.page][0], start=False)
+            self.second(True)
+        elif not on and self.clock:
+            GLib.source_remove(self.clock)
+            if self.frames:
+                GLib.source_remove(self.frames)
+            self.clock = self.frames = 0
+            for f in self.leave.values():
+                f()
+
+    def second(self, now=False):
+        if not self.live():
+            return False
+        if t := self.ticks.get(self.page):
+            t()
+        keys, sec = self.pages[self.page]
+        if not now:
+            self.count += 1
+            if self.count % sec == 0:
+                self.get(keys, start=False)
+        if not self.frames:
+            self.frames = GLib.timeout_add(40, self.frame)
+        return True
+
+    def frame(self):
+        """25 pictures a second for the bands of the Power page; without a charger the timer stops."""
+        if self.page == 'power' and self.live() and self.stream.step():
+            return True
+        self.frames = 0
+        return False
+
+    # ---- the frame of the window
+    def toast(self, text, bad=False, undo=False):
+        self.note.set_child(box(H, 10, ic('alert-triangle' if bad else 'check', 's', 'bad' if bad else 'good'), lab(text, wrap=True, max_width_chars=60), btn(tr('Undo', 'Отменить'), self.undo) if undo else None, cls='toast'))
+        self.note.set_reveal_child(True)
+        if self.note_timer:
+            GLib.source_remove(self.note_timer)
+        self.note_timer = GLib.timeout_add(12000 if undo else 7000 if bad else 3000, self.untoast)
+
+    def untoast(self):
+        self.note_timer = 0
+        self.note.set_reveal_child(False)
+        return False
+
+    def side_state(self, root):
+        o = root.is_open()
+        for c, on in (('open', o and not root.narrow), ('over', o and bool(root.narrow))):
+            (self.side.add_css_class if on else self.side.remove_css_class)(c)
+        for k, _, t in PAGES:
+            self.nav[k].set_tooltip_text(None if o else t)
+        self.burger.set_tooltip_text((tr('Hide names', 'Скрыть названия') if o else tr('Show names', 'Показать названия')) + ' (Ctrl+B)')
+        self.st['side'] = root.keep
+        if o and root.narrow:
+            self.nav[self.page].grab_focus()
+
+    def make_window(self):
+        self.prefs, self.pref_timer, self.undo_do = [], 0, None
+        self.pages, self.scrolls, self.nav, self.ticks, self.leave, self.names = {}, {}, {}, {}, {}, {k: t for k, _, t in PAGES}
+        self.page, self.count, self.clock, self.frames, self.note_timer, self.first_hit = None, 0, 0, 0, 0, None
+
+        def entry(icon, text, act, *cls):
+            b = Gtk.Button(child=box(H, 0, ic(icon, width_request=46), Clip(lab(text, *cls))))
+            b.add_css_class('nav')
+            b.connect('clicked', lambda *_: act())
+            return name(b, text)
+        self.burger = entry('menu-2', 'Galaxy Book', lambda: self.root.toggle(), 'mid')
+        name(self.burger, tr('Names of the sections', 'Названия разделов'))
+        self.side = box(V, 4, self.burger, cls='side')
+        self.burger.set_margin_bottom(10)
+        for k, i, t in PAGES:
+            self.nav[k] = entry(i, t, lambda k=k: (self.entry.set_text(''), self.go(k)))
+            if k == 'app':
+                self.side.append(box(V, 0, vexpand=True))       # at the very bottom
+            self.side.append(self.nav[k])
+        self.title = lab('', 'h1', hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        self.entry = Gtk.SearchEntry(placeholder_text=tr('Search settings', 'Поиск настроек'), width_chars=12, max_width_chars=30, valign=CENTER, search_delay=120)
+        self.entry.connect('search-changed', lambda e: self.search(e.get_text()))
+        self.entry.connect('activate', lambda e: self.first_hit and self.first_hit())
+        self.entry.connect('stop-search', lambda e: (e.set_text(''), self.win.set_focus(None)))
+        close = btn('', lambda: self.win.close(), 'x', 'x')
+        name(close, tr('Close', 'Закрыть'))
+        head = Gtk.WindowHandle(child=box(H, 14, self.title, self.entry, close, margin_start=26, margin_end=14, margin_top=14, margin_bottom=8))
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=140, vhomogeneous=False, hhomogeneous=False)
+        self.hits_box = box(V, 4, margin_start=26, margin_end=26, margin_top=8, margin_bottom=26)
+        self.hits = Gtk.ScrolledWindow(child=self.hits_box, vexpand=True, visible=False, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.note = Gtk.Revealer(halign=CENTER, valign=END, margin_bottom=18, margin_start=16, margin_end=16, transition_type=Gtk.RevealerTransitionType.CROSSFADE)
+        over = Gtk.Overlay(child=box(V, 0, head, self.stack, self.hits, hexpand=True))
+        over.add_overlay(self.note)
+        over.set_overflow(Gtk.Overflow.HIDDEN)
+        scrim = box(V, 0, cls='scrim')
+        tap = Gtk.GestureClick()
+        tap.connect('pressed', lambda *_: self.root.toggle(False))
+        scrim.add_controller(tap)
+        self.root = Root(over, scrim, self.side, bool(self.st.get('side')) if P['side'] == 'last' else P['side'] == 'open', self.side_state)
+        w, h = self.st.get('size', [1180, 860])
+        self.win = win = Gtk.ApplicationWindow(application=self, title=tr('Galaxy Book Settings', 'Настройки Galaxy Book'), default_width=w, default_height=h, decorated=False, icon_name='galaxybook6-settings')
+        win.add_css_class('gbs')
+        win.set_child(self.root)
+        win.set_size_request(420, 360)
+        keys = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        for trig, act in (('<Control>b', lambda: self.root.toggle()), ('<Control>f', lambda: self.entry.grab_focus()), ('<Control>w', lambda: win.close()), ('Escape', self.escape),
+                          *[(f'<Control>{n + 1}', lambda k=k: self.go(k)) for n, (k, *_) in enumerate(PAGES)]):
+            keys.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string(trig), Gtk.CallbackAction.new(lambda w, a, act=act: act() is not False)))
+        win.add_controller(keys)
+        win.connect('map', lambda *_: (GLib.idle_add(self.awake), HYPR and GLib.timeout_add(30, lambda: self.dress() and False)))
+        win.connect('notify::is-active', lambda w, _: w.is_active() or [s.let_go() for s in SLIDES])
+        win.connect('unmap', self.awake)
+        win.connect('notify::suspended', self.awake)
+        win.connect('notify::is-active', lambda w, _: w.is_active() and self.v and self.get(start=False))
+        win.connect('close-request', self.closed)
+
+    def escape(self):
+        if self.root.narrow and self.root.over:
+            return self.root.toggle(False)
+        if self.entry.get_text():
+            return self.entry.set_text('')
+        return False
+
+    def closed(self, win):
+        self.st['size'] = [win.get_width(), win.get_height()]
+        try:
+            os.makedirs(os.path.dirname(STATE), exist_ok=True)
+            json.dump(self.st, open(STATE, 'w'))
+        except OSError:
+            pass
+        GLib.idle_add(self.quit)
+        return False
+
+    def show_window(self, page):
+        if self.win:
+            if page:
+                self.entry.set_text('')
+                self.go(page)
+            self.win.present()
+            if os.environ.get('HYPRLAND_INSTANCE_SIGNATURE'):           # on another workspace, or behind a full-screen window
+                self.focus_hyprland()
+            return
+        self.make_window()
+        self.go(page or (self.st.get('page', 'display') if P['start'] == 'last' else P['start']))
+        self.get(self.pages[self.page][0])
+        self.get()
+        self.win.present()
+        self.win.set_focus(None)
+
+    def focus_hyprland(self):
+        self.hypr(f'hl.dsp.focus({{ window = "class:{ID}" }})')
+
+    def hypr(self, what):
+        try:
+            Gio.Subprocess.new(['hyprctl', 'dispatch', what], Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE)
+        except GLib.Error:
+            pass
+
+
+class Split(Holder):
+    """The number on the left and the picture on the right; in a narrow card one under the other."""
+    def low(self, w):
+        return 0 < w < 520
+
+    def do_measure(self, o, size):
+        a, b = self.kids
+        if o == H:
+            return max(a.measure(H, -1)[0], b.measure(H, -1)[0]), 700, -1, -1
+        n = a.measure(V, size)[1] + b.measure(V, size)[1] + 8 if self.low(size) else max(a.measure(V, 190)[1], b.measure(V, -1)[1])
+        return n, n, -1, -1
+
+    def do_size_allocate(self, w, h, base):
+        a, b = self.kids
+        if self.low(w):
+            ah = a.measure(V, w)[1]
+            self.put(a, 0, 0, w, ah)
+            self.put(b, 0, ah + 8, w, h - ah - 8)
+        else:
+            self.put(a, 0, 0, 190, h)
+            self.put(b, 200, 0, w - 200, h)
+
+
+def main():
+    app = App()
+    if '--gapplication-service' in sys.argv:                    # started by the bus, which then says what to show
+        app.set_flags(app.get_flags() | Gio.ApplicationFlags.IS_SERVICE)
+        return app.run(None)
+    app.first = next((a for a in sys.argv[1:] if not a.startswith('-')), '')
+    app.register(None)
+    if app.get_is_remote():                                     # there is a window already: show that one
+        app.activate_action('page', VT('s', app.first))
+        app.get_dbus_connection().flush_sync(None)
+        return 0
+    return app.run(None)
+
+
+if __name__ == '__main__':
+    GLib.set_prgname(ID)                                        # the class of the window
+    sys.exit(main())

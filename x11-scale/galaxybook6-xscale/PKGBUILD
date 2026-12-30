@@ -1,0 +1,17 @@
+# The scale of the screen for X11 programs in Hyprland with xwayland.force_zero_scaling
+pkgname=galaxybook6-xscale
+pkgver=1.0
+pkgrel=1
+pkgdesc="Hyprland: X11 programs (Steam, Zoom and others) follow the scale of the screen, games keep the real resolution"
+arch=(any)
+license=(MIT)
+depends=(python python-xlib hyprland)
+optdepends=('libnotify: names the programs that have to be restarted after the scale has changed')
+source=(galaxybook6-xscale galaxybook6-xscale.service)
+sha256sums=(SKIP SKIP)
+package() {
+  install -Dm755 galaxybook6-xscale "$pkgdir/usr/bin/galaxybook6-xscale"
+  install -Dm644 galaxybook6-xscale.service "$pkgdir/usr/lib/systemd/user/galaxybook6-xscale.service"
+  install -d "$pkgdir/usr/lib/systemd/user/graphical-session.target.wants"
+  ln -s ../galaxybook6-xscale.service "$pkgdir/usr/lib/systemd/user/graphical-session.target.wants/galaxybook6-xscale.service"
+}

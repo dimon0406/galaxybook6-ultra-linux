@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.galaxybook6.Settings
+Exec=/usr/bin/galaxybook6-settings --gapplication-service
