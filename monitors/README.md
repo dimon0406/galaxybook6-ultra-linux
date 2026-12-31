@@ -24,7 +24,8 @@ mouse. Enter applies, Esc closes. Fn+F4 sends Super+P, so both do the same, and 
 
 ## What the patch changes in Monique
 
-The patch is for version 1.1.1. That move from 1.1.0 was checked in a virtual machine only: docking, undocking, the lid and sleep with virtual monitors.
+The patch is for version 1.1.1. It runs on the laptop; docking, undocking, the lid and sleep
+were checked with virtual monitors only, a real dock and external monitors not yet.
 One test of the project, `test_pinned_profile_survives_the_standby_flap_it_causes`, fails with the patch, as it did with 1.1.0: the daemon applies
 the same profile once more.
 

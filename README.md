@@ -171,11 +171,10 @@ The laptop itself runs the owner's own builds of the same fixes, not these files
 so the camera, the light sensor, the Fn keys, the microphone light and the fingerprint reader were confirmed with those builds
 only. The code is meant to be the same, but the cleaned-up packages have not been run on a real Galaxy Book yet.
 
-**Not checked with real external monitors yet**: Galaxy Book Settings, the tray menu, `x11-scale` and the new rule for the Zoom preview run on the
-laptop with its own screen. How they behave with a dock was tried with virtual monitors only.
+**Checked on the laptop** with its own screen: Galaxy Book Settings 1.2, the tray menu 1.30 (the brightness correction, "VRR off"), Monique 1.1.1 with the
+patch, `x11-scale`, clicks on Steam notifications, the Zoom preview, `update-guard`.
 
-**Checked in a virtual machine only, not on the laptop yet**: the see-through background of Galaxy Book Settings 1.2, "VRR off" in the settings and in the
-menu 1.29, Monique 1.1.1 with the patch, and `update-guard`.
+**Not checked yet**: all of these with a real dock and real external monitors. That was tried with virtual monitors only.
 
 ## Licenses
 

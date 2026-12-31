@@ -6,6 +6,7 @@ A window and a tray menu for the settings of the laptop. They work in Hyprland w
 
 * **Automatic brightness** of the laptop screen by the light sensor, with your correction remembered. What changed it, and when, is
   in `~/.local/state/galaxybook6-tray/correction.log`. External monitors are not touched.
+  Dim the screen with the keys and switch automatic brightness off within 2 minutes: the correction from before the keys comes back.
 * **Keyboard light** by the light sensor: a level for each kind of light, off after a pause in typing (**Turn off after**: 5 seconds
   to 5 minutes, your own time, or never). From the keyboard only the fact of a key press is taken, never which key.
 * Fan mode and power profile, battery charge limit, USB charging while off, turning on with the lid.
@@ -40,8 +41,7 @@ Parts that are not installed (autoscroll, camera, Fn keys) are not shown.
 |---|---|
 | ![Sleep](../docs/screenshots/sleep.png) | ![App settings](../docs/screenshots/app.png) |
 
-**Not checked yet** with real external monitors, only on the laptop screen and with virtual ones. The see-through background and "VRR off" (version 1.2, menu
-1.29) were checked in a virtual machine only.
+**Not checked yet** with real external monitors, only on the laptop screen and with virtual ones.
 
 ## VRR in Hyprland
 
