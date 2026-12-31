@@ -12,6 +12,9 @@ then put the original one in their place, and the fixes would be gone without a 
   updated as usual, and pacman says "ignoring package upgrade" for ours.
 * `galaxybook6-own news` shows what has come out where they come from (new version of the original, new commits). Then `git pull` here, and run the
   `install.sh` of that part again when it has been moved to the new version.
+* `galaxybook6-own check` shows everything that is new in three parts: the system, the AUR, and our packages. It installs nothing and says so if a
+  source did not answer. As a button in the Commands tab of the patched [Noctalia](../noctalia), a line in `~/.config/noctalia/galaxybook6-actions.conf`:
+  `Check for updates | list-search | term | galaxybook6-own check`
 * `galaxybook6-own guard` prints packages that are not protected.
 
-Installing a package file (`pacman -U`, and so every `install.sh` here) still works. Checked in a virtual machine only.
+Installing a package file (`pacman -U`, and so every `install.sh` here) still works. The protection runs on the laptop.
