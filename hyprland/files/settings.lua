@@ -81,6 +81,7 @@ hl.bind("XF86PowerOff", function()
     hl.exec_cmd("noctalia msg session power-key " .. ((what == "sleep" or what == "nothing") and what or "lock"))
 end)
 require("galaxybook6.zoom")
+require("galaxybook6.steam")        -- clicks on Steam notifications
 
 ---------------- Screenshots: Print is a region, Super+Print the whole screen (CachyOS); Shift+Print the whole screen as well
 hl.bind("SHIFT + Print", hl.dsp.exec_cmd("noctalia msg screenshot-fullscreen"))
