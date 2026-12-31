@@ -412,9 +412,13 @@ class AutoBright:
     With the lid closed, during sleep and on another console the sensor is ignored. External monitors are left alone.
     The correction changes by exactly as much as the person moved the brightness, not by "brightness minus curve", which would
     also take in the jitter of the sensor and a brightness that is still moving.
+    Automatic brightness switched off within AFTER seconds of the keys: the person was setting the brightness by hand, not
+    the correction, so the one from before those presses comes back. Otherwise "dim it to 0 for the night, then switch it off"
+    left a dark screen for the morning. Below 5% and above 100% there is nothing to correct. In the first CALM seconds after
+    sleep, the lid and switching on, until the sensor answers, the keys leave the correction alone: it still shows the old light or 0.
     Who changed the brightness and when: ~/.local/state/galaxybook6-tray/brightness.log, the correction: correction.log
     """
-    STEP, HOLD, RAMP, TICK, CALM = 10, (4000, 8000), 1800, 50, 5
+    STEP, HOLD, RAMP, TICK, CALM, AFTER = 10, (4000, 8000), 1800, 50, 5, 120
     KDE = ('org.kde.ScreenBrightness', '/org/kde/ScreenBrightness/display0', 'org.kde.ScreenBrightness.Display')
     MARK = os.path.join(GLib.get_user_runtime_dir(), 'galaxybook6-brightness-user')
     LOG = os.path.join(GLib.get_user_state_dir(), 'galaxybook6-tray', 'brightness.log')
@@ -425,6 +429,8 @@ class AutoBright:
         self.app, self.dir = app, next(iter(glob.glob(self.SYS + '/*')), None)
         self.on, self.last, self.base, self.timer, self.ramp, self.wait = False, None, None, 0, 0, 0
         self.asleep, self.wrote, self.mark, self.known, self.woke = False, 0, 0, None, -99     # known: the brightness that Noctalia knows
+        self.fresh = True                                    # the sensor has answered since sleep, the lid or switching on
+        self.keys = None                                     # presses in a row: [correction before them, time of the last one]
         if not self.dir:
             return
         self.audit()
@@ -471,12 +477,14 @@ class AutoBright:
         elif int(was[-1]) != now:
             self.note(f'correction {was[-1]}% -> {now:+d}%, source: settings file changed while the menu was not running')
 
-    def correct(self, new, who):
+    def correct(self, new, who, keys=False):
         """The only place where the correction changes."""
         old = self.app.conf['bright_shift']
         if new == old:
             return
         self.app.save(bright_shift=new)
+        now = time.clock_gettime(time.CLOCK_BOOTTIME)        # counts sleep: after a night the presses are old
+        self.keys = None if not keys else [self.keys[0] if self.keys and now - self.keys[1] < self.AFTER else old, now]
         self.note(f'correction {old:+d}% -> {new:+d}%, source: {who}')
         self.log('user', f'correction {old:+d}% -> {new:+d}%, source: {who}')
         self.app.changed()
@@ -547,11 +555,18 @@ class AutoBright:
         ref = self.base if self.base is not None else lux
         if was is None or not self.on or ref is None or not self.able():
             return
+        if self.unsure():
+            self.note(f'correction stays {self.app.conf["bright_shift"]:+d}%, brightness {was}% -> {pct}% by hand: the sensor has not answered yet')
+            if not self.wait and not self.ramp:              # when it answers, the brightness goes back to the curve
+                self.again(2000)
+            return
         aim = max(5, min(100, self.curve(ref) + self.app.conf['bright_shift']))
         settled = not self.ramp and not self.wait and abs(aim - was) <= 5
-        want = pct if settled else max(0, min(100, aim + pct - was))
+        want = max(5, min(100, pct if settled else aim + pct - was))
+        if want == aim:                                      # at the edge: 5% -> 0 -> 5% changes nothing
+            return
         self.correct(round(want - self.curve(ref)), f'{f[3] if len(f) > 3 else "brightness key or slider"} '
-                     f'(brightness {was}% -> {pct}%, light {ref:.0f} lx)')
+                     f'(brightness {was}% -> {pct}%, light {ref:.0f} lx)', True)
         if not settled and not self.wait:                    # it was still moving, or a program had changed it: go on to the right one
             self.stop()
             self.known = pct
@@ -562,12 +577,16 @@ class AutoBright:
         if on and not self.on:
             self.last = self.base = None
             self.known = round(self.get())
+            self.woke, self.fresh = time.monotonic(), False
             self.log('auto', 'on')
             self.app.light.claim('screen', self.feed)
         elif self.on and not on:
             self.app.light.release('screen')
             self.stop()
             self.log('auto', 'off' if self.app.light.have else 'light sensor is gone')
+            k, self.keys = self.keys, None
+            if k and not self.app.conf['bright_auto'] and time.clock_gettime(time.CLOCK_BOOTTIME) - k[1] < self.AFTER:
+                self.correct(k[0], 'automatic brightness turned off right after the keys, they were not a correction')
         self.on = on
         self.app.changed()
 
@@ -580,14 +599,14 @@ class AutoBright:
         self.timer = self.ramp = self.wait = 0
 
     def sleep(self, down):
-        self.asleep, self.woke = bool(down), time.monotonic()
+        self.asleep, self.woke, self.fresh = bool(down), time.monotonic(), False
         self.stop()
         self.log('system', 'going to sleep' if down else 'woke up')
         if not down:
             self.again(3000)
 
     def lid(self, closed):
-        self.woke = time.monotonic()
+        self.woke, self.fresh = time.monotonic(), False
         self.stop()
         self.log('system', 'lid closed, sensor ignored' if closed else 'lid opened')
         if not closed:
@@ -613,6 +632,8 @@ class AutoBright:
         return max(5, min(100, self.curve(self.app.light.lux) + self.app.conf['bright_shift']))
 
     def feed(self, lux):
+        if lux is not None and lux > 0 and time.monotonic() - self.woke > 1:
+            self.fresh = True
         if lux is None or self.wait or self.ramp:
             return
         if self.base is None:                        # just switched on: go straight to the right brightness
@@ -625,6 +646,10 @@ class AutoBright:
         if side and not self.timer:
             self.side = side
             self.timer = GLib.timeout_add(self.HOLD[side < 0], self.go)
+
+    def unsure(self):
+        """The sensor has not answered yet. 0 is no answer: it says so while waking up. In the dark wait CALM seconds."""
+        return not self.fresh and time.monotonic() - self.woke < self.CALM
 
     def calm(self):
         """Not the time to change the correction from a window: sleep, a closed lid, another console and the first CALM seconds after them."""
